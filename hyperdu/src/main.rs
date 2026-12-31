@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{IsTerminal, Write},
+    io::{BufWriter, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -63,6 +63,14 @@ macro_rules! outln {
 // two copies of the same FFI would drift apart.
 fn fs_total_free(path: &Path) -> Option<(u64, u64)> {
     hyperdu_core::volume::total_free(path)
+}
+
+fn write_json_report(writer: impl Write, rows: &[(PathBuf, hyperdu_core::Stat)]) -> Result<()> {
+    let mut buffered = BufWriter::with_capacity(64 * 1024, writer);
+    hyperdu_core::report::write_json(&mut buffered, rows)?;
+    // Drop would silently discard errors writing the last buffer.
+    buffered.flush()?;
+    Ok(())
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Debug)]
@@ -1118,7 +1126,7 @@ fn main() -> Result<()> {
             outln!("wrote CSV: {}", csv_path.display());
         }
         if let Some(json_path) = args.json.as_ref().or(auto_json.as_ref()) {
-            hyperdu_core::report::write_json(File::create(json_path)?, &v)?;
+            write_json_report(File::create(json_path)?, &v)?;
             outln!("wrote JSON: {}", json_path.display());
         }
         // Optional classification after scan
@@ -1761,5 +1769,76 @@ mod max_depth_parsing_tests {
             Some(4_294_967_296),
             "a value du accepts must not be capped at u32"
         );
+    }
+}
+
+#[cfg(test)]
+mod json_report_tests {
+    use std::io;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Sink {
+        bytes: Vec<u8>,
+        writes: usize,
+        fail_flush: bool,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                return Err(io::Error::other("flush failed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn small_reports_propagate_final_write_and_flush_errors() {
+        // Even "[]" cannot fit in this destination. Serialization into the
+        // buffer succeeds, so the only chance to see the error is at flush.
+        let mut tiny = [0u8; 1];
+        let error = write_json_report(tiny.as_mut_slice(), &[]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WriteZero
+        );
+
+        let mut sink = Sink {
+            fail_flush: true,
+            ..Sink::default()
+        };
+        let error = write_json_report(&mut sink, &[]).unwrap_err();
+        assert_eq!(sink.bytes, b"[]");
+        assert_eq!(error.to_string(), "flush failed");
+    }
+
+    #[test]
+    fn large_reports_batch_writes_without_changing_json_bytes() {
+        let rows: Vec<_> = (0..2048)
+            .map(|n| {
+                (
+                    PathBuf::from(format!("日本語/\"folder\"\\{n}")),
+                    hyperdu_core::Stat {
+                        logical: n,
+                        physical: n * 2,
+                        files: n + 1,
+                    },
+                )
+            })
+            .collect();
+        let mut expected = Vec::new();
+        hyperdu_core::report::write_json(&mut expected, &rows).unwrap();
+        assert!(expected.len() > 64 * 1024);
+        let mut sink = Sink::default();
+        write_json_report(&mut sink, &rows).unwrap();
+        assert_eq!(sink.bytes, expected);
+        assert!(sink.writes > 1 && sink.writes < rows.len());
     }
 }
