@@ -542,6 +542,35 @@ pub fn top_by_physical(map: StatMap, n: usize) -> Vec<(PathBuf, Stat)> {
         b.1.physical.cmp(&a.1.physical).then_with(|| a.0.cmp(&b.0))
     }
 
+    // On smaller scans and broad selections one partition is cheaper.
+    // 32K rows occupy 1.5 MiB on 64-bit targets. Require at least a 32x
+    // reduction in candidate storage before doing repeated partitions.
+    if map.len() >= 32 * 1024 && n > 1 && n <= map.len() / 64 {
+        // For small limits, never materialize all the losing rows. The
+        // current nth row bounds every later cutoff, including ties on path.
+        // Keep that cutoff in place while collecting the next n challengers.
+        let mut rows = map.into_iter();
+        let mut best = Vec::with_capacity(2 * n);
+        best.extend(rows.by_ref().take(2 * n));
+        loop {
+            best.select_nth_unstable_by(n - 1, order);
+            best.truncate(n);
+            for row in rows.by_ref() {
+                if order(&row, &best[n - 1]).is_lt() {
+                    best.push(row);
+                    if best.len() == 2 * n {
+                        break;
+                    }
+                }
+            }
+            if best.len() == n {
+                break;
+            }
+        }
+        best.sort_unstable_by(order);
+        return best;
+    }
+
     let mut v: Vec<(PathBuf, Stat)> = map.into_iter().collect();
     if n == 0 || v.len() <= n {
         v.sort_unstable_by(order);
