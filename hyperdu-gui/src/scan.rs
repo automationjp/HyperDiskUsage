@@ -28,6 +28,7 @@ impl Update {
         }
     }
 }
+#[derive(Default)]
 struct Prepared {
     nodes: Vec<Node>,
     parents: Vec<(PathBuf, Orders)>,
@@ -302,6 +303,21 @@ pub struct Model {
     pending: HashSet<PathBuf>,
     pub direct_files: Stat,
 }
+
+fn sibling_order(
+    sort: usize,
+    (pa, sa): (&Path, &Stat),
+    (pb, sb): (&Path, &Stat),
+) -> std::cmp::Ordering {
+    match sort {
+        1 => sb.logical.cmp(&sa.logical),
+        2 => sb.files.cmp(&sa.files),
+        3 => return pa.cmp(pb),
+        _ => sb.physical.cmp(&sa.physical),
+    }
+    .then_with(|| pa.cmp(pb))
+}
+
 impl Model {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -322,9 +338,66 @@ impl Model {
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
-    fn absorb(&mut self, root: &Path, map: StatMap) -> Prepared {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+    // ChildCompleted changes exactly one entry in the root's orders. Search before
+    // replacing its old stat, while every order is still sorted. The UI may still
+    // be reading these slices, so only copy an order if the position changes.
+    fn reordered_child(&self, path: &Path, stat: &Stat) -> Option<(u32, Orders)> {
+        if path.parent() != Some(&self.root) {
+            return None;
+        }
+        let &id = self.paths.get(path)?;
+        let mut orders = self.children.get(&self.root)?.clone();
+        let old = self.entry(id);
+        for (sort, ids) in orders[..3].iter_mut().enumerate() {
+            if self.cancelled() {
+                return None;
+            }
+            if sibling_order(sort, old, (path, stat)).is_eq() {
+                continue;
+            }
+            let from = ids
+                .binary_search_by(|&i| sibling_order(sort, self.entry(i), old))
+                .ok()?;
+            let slot =
+                ids.partition_point(|&i| sibling_order(sort, self.entry(i), (path, stat)).is_lt());
+            // The insertion slot includes the old entry if it sorts before the new one.
+            let to = slot - usize::from(slot > from);
+            if to < from {
+                Arc::make_mut(ids)[to..=from].rotate_right(1);
+            } else if to > from {
+                Arc::make_mut(ids)[from..=to].rotate_left(1);
+            }
+        }
+        Some((id, orders))
+    }
+    fn absorb(&mut self, root: &Path, mut map: StatMap) -> Prepared {
+        let updated = map
+            .get(root)
+            .and_then(|stat| self.reordered_child(root, stat));
+        if self.cancelled() {
+            return Prepared::default();
+        }
         self.pending.remove(root);
-        self.insert_all(map.into_iter())
+        let Some((id, orders)) = updated else {
+            return self.insert_all(map.into_iter());
+        };
+        let (path, stat) = map.remove_entry(root).expect("child stat just looked up");
+        // Descendants still need their own new sibling orders. Keep the placeholder
+        // out of this pass so it never triggers a second sort of the entire root.
+        let mut prepared = self.insert_all(map.into_iter());
+        if self.cancelled() {
+            return Prepared::default();
+        }
+        self.set_node(id, path.clone(), stat, false);
+        prepared.nodes.push((id, path, stat, false));
+        self.children.insert(self.root.clone(), orders.clone());
+        prepared.parents.push((self.root.clone(), orders));
+        prepared
     }
     fn replace_batch(&mut self, mut map: StatMap) -> Prepared {
         let total = map.remove(&self.root).unwrap_or_default();
@@ -353,12 +426,7 @@ impl Model {
         let mut touched: HashMap<PathBuf, Vec<u32>> = HashMap::new();
         let mut nodes = Vec::new();
         for (path, stat) in items {
-            if nodes.len() % CHUNK_NODES == 0
-                && self
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
-            {
+            if nodes.len() % CHUNK_NODES == 0 && self.cancelled() {
                 break;
             }
             let Some(parent) = path.parent().map(Path::to_path_buf) else {
@@ -378,35 +446,20 @@ impl Model {
         }
         let mut parents = Vec::with_capacity(touched.len());
         for (parent, indices) in touched {
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
-            {
+            if self.cancelled() {
                 break;
             }
             let orders: Orders = std::array::from_fn(|sort| {
-                if self
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
-                {
+                if self.cancelled() {
                     return Arc::from([]);
                 }
                 let mut sorted = indices.clone();
-                sorted.sort_unstable_by(|a, b| {
-                    let (pa, sa) = self.entry(*a);
-                    let (pb, sb) = self.entry(*b);
-                    match sort {
-                        1 => sb.logical.cmp(&sa.logical),
-                        2 => sb.files.cmp(&sa.files),
-                        3 => pa.cmp(pb),
-                        _ => sb.physical.cmp(&sa.physical),
-                    }
-                    .then_with(|| pa.cmp(pb))
-                });
+                sorted.sort_unstable_by(|&a, &b| sibling_order(sort, self.entry(a), self.entry(b)));
                 Arc::from(sorted)
             });
+            if self.cancelled() {
+                break;
+            }
             self.children.insert(parent.clone(), orders.clone());
             parents.push((parent, orders));
         }
@@ -600,6 +653,100 @@ mod tests {
         assert_eq!(m.total_of(&root).logical, 10);
         assert_eq!(m.rows().len(), 3);
     }
+
+    #[test]
+    fn completed_children_match_full_sort_and_share_unchanged_orders() {
+        fn publish(ui: &mut Model, prepared: Prepared) {
+            ui.apply(Update::Nodes(prepared.nodes));
+            for (parent, orders) in prepared.parents {
+                ui.apply(Update::Parent(parent, orders));
+            }
+        }
+        let root = PathBuf::from("root");
+        let mut worker = Model::new(root.clone());
+        let mut ui = Model::new(root.clone());
+        let mut reference = Model::new(root.clone());
+        let paths: Vec<_> = ["c", "a", "d", "b"].map(|name| root.join(name)).into();
+        reference.expect(paths.clone());
+        publish(&mut ui, worker.expect(paths));
+        let names = ui.children[&root][3].clone();
+        // Different completion order, ties on each metric, a zero-sized child
+        // and an existing row moving back down after a smaller replacement.
+        for (name, logical, physical, files) in [
+            ("c", 2, 6, 1),
+            ("b", 9, 6, 3),
+            ("a", 2, 1, 3),
+            ("d", 0, 0, 0),
+            ("b", 1, 0, 1),
+        ] {
+            let path = root.join(name);
+            let id = ui.paths[&path];
+            let mut map = StatMap::default();
+            map.insert(
+                path.clone(),
+                Stat {
+                    logical,
+                    physical,
+                    files,
+                },
+            );
+            if name == "c" {
+                map.insert(
+                    path.join("nested"),
+                    Stat {
+                        logical: 1,
+                        physical: 1,
+                        files: 1,
+                    },
+                );
+            }
+            let before = ui.children[&root].clone();
+            reference.pending.remove(&path);
+            reference.insert_all(map.clone().into_iter());
+            publish(&mut ui, worker.absorb(&path, map));
+            assert_eq!(ui.paths[&path], id);
+            assert_eq!(ui.children, reference.children);
+            assert_eq!(ui.pending, reference.pending);
+            assert_eq!(
+                ui.total_of(&root).physical,
+                reference.total_of(&root).physical
+            );
+            assert!(Arc::ptr_eq(&names, &ui.children[&root][3]));
+            for (old, new) in before.iter().zip(&ui.children[&root]) {
+                if old == new {
+                    assert!(Arc::ptr_eq(old, new));
+                }
+            }
+        }
+        assert_eq!(ui.pending_count(), 0);
+        assert_eq!(ui.entry_count(), 5);
+        assert_eq!(ui.direct_files_of(&root.join("c")).physical, 5);
+    }
+
+    #[test]
+    fn cancelled_child_keeps_the_pending_row_and_publishes_nothing() {
+        let root = PathBuf::from("root");
+        let path = root.join("b");
+        let mut worker = Model::new(root.clone());
+        worker.expect(vec![root.join("a"), path.clone()]);
+        let before = worker.children[&root].clone();
+        worker.cancel = Some(Arc::new(AtomicBool::new(true)));
+        let mut map = StatMap::default();
+        map.insert(
+            path.clone(),
+            Stat {
+                files: 1,
+                ..Stat::default()
+            },
+        );
+        map.insert(path.join("nested"), Stat::default());
+        let prepared = worker.absorb(&path, map);
+        assert!(prepared.nodes.is_empty() && prepared.parents.is_empty());
+        assert!(worker.is_pending(&path));
+        assert_eq!(worker.entry_count(), 2);
+        assert_eq!(worker.children[&root], before);
+    }
+
     #[test]
     fn both_gui_modes_match_core_total_and_exports() {
         let temp = tempfile::tempdir().unwrap();
