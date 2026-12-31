@@ -1214,100 +1214,43 @@ fn main() -> Result<()> {
             _ => hyperdu_core::HeuristicsMode::Auto,
         };
 
+        let print_row = |path: &Path, stat: &hyperdu_core::Stat| {
+            let bytes = if args.apparent_size {
+                stat.logical
+            } else {
+                stat.physical
+            };
+            let blocks = div_ceil(bytes, bs as u64);
+            if print_time {
+                outln!(
+                    "{}\t{}\t{}",
+                    blocks,
+                    format_time(path, time_kind, time_style),
+                    path.display()
+                );
+            } else {
+                outln!("{}\t{}", blocks, path.display());
+            }
+        };
+
         #[cfg(feature = "rayon-par")]
-        {
-            if cfg.auto_parallel {
-                let t0 = std::time::Instant::now();
-                let merged = hyperdu_core::auto_parallel_scan(roots.clone(), &opt)?;
-                total_dt += t0.elapsed();
-                if let Some(v) = &view {
-                    let files = roots.iter().filter_map(|r| merged.get(r)).map(|s| s.files);
-                    v.shared().record_total(files.sum());
-                }
-                drop(view);
-                for root in &roots {
-                    let mut entries: Vec<(PathBuf, hyperdu_core::Stat)> = merged
-                        .iter()
-                        .filter(|(p, _)| p.starts_with(root))
-                        .map(|(p, s)| (p.clone(), *s))
-                        .collect();
-                    entries.sort_unstable_by(|a, b| post_order_cmp(&a.0, &b.0));
-                    for (p, s) in entries {
-                        if p.as_os_str().is_empty() {
-                            continue;
-                        }
-                        // Hides the row, never the number: `s` came from a
-                        // full-depth walk, exactly as GNU du's -d does.
-                        if !within_display_depth(&p, &roots, max_depth) {
-                            continue;
-                        }
-                        let bytes = if args.apparent_size {
-                            s.logical
-                        } else {
-                            s.physical
-                        };
-                        let blocks = div_ceil(bytes, bs as u64);
-                        if print_time {
-                            outln!(
-                                "{}\t{}\t{}",
-                                blocks,
-                                format_time(&p, time_kind, time_style),
-                                p.display()
-                            );
-                        } else {
-                            outln!("{}\t{}", blocks, p.display());
-                        }
-                    }
-                }
-                return Ok(());
+        if cfg.auto_parallel {
+            let t0 = std::time::Instant::now();
+            // auto_parallel_scan dispatches OuterOnly to parallel_scan as well.
+            let merged = hyperdu_core::auto_parallel_scan(roots.clone(), &opt)?;
+            total_dt += t0.elapsed();
+            if let Some(v) = &view {
+                let files = roots.iter().filter_map(|r| merged.get(r)).map(|s| s.files);
+                v.shared().record_total(files.sum());
             }
-            if cfg.auto_parallel
-                && matches!(opt.heuristics_mode, hyperdu_core::HeuristicsMode::OuterOnly)
-            {
-                let t0 = std::time::Instant::now();
-                let merged = hyperdu_core::parallel_scan(roots.clone(), &opt)?;
-                total_dt += t0.elapsed();
-                if let Some(v) = &view {
-                    let files = roots.iter().filter_map(|r| merged.get(r)).map(|s| s.files);
-                    v.shared().record_total(files.sum());
+            drop(view);
+            for root in &roots {
+                let rows = merged.iter().filter(|(p, _)| p.starts_with(root));
+                for (p, s) in compat_rows(rows, &roots, max_depth) {
+                    print_row(p, s);
                 }
-                drop(view);
-                for root in &roots {
-                    let mut entries: Vec<(PathBuf, hyperdu_core::Stat)> = merged
-                        .iter()
-                        .filter(|(p, _)| p.starts_with(root))
-                        .map(|(p, s)| (p.clone(), *s))
-                        .collect();
-                    entries.sort_unstable_by(|a, b| post_order_cmp(&a.0, &b.0));
-                    for (p, s) in entries {
-                        if p.as_os_str().is_empty() {
-                            continue;
-                        }
-                        // Hides the row, never the number: `s` came from a
-                        // full-depth walk, exactly as GNU du's -d does.
-                        if !within_display_depth(&p, &roots, max_depth) {
-                            continue;
-                        }
-                        let bytes = if args.apparent_size {
-                            s.logical
-                        } else {
-                            s.physical
-                        };
-                        let blocks = div_ceil(bytes, bs as u64);
-                        if print_time {
-                            outln!(
-                                "{}\t{}\t{}",
-                                blocks,
-                                format_time(&p, time_kind, time_style),
-                                p.display()
-                            );
-                        } else {
-                            outln!("{}\t{}", blocks, p.display());
-                        }
-                    }
-                }
-                return Ok(());
             }
+            return Ok(());
         }
         #[cfg(not(feature = "rayon-par"))]
         {
@@ -1323,38 +1266,13 @@ fn main() -> Result<()> {
             let t0 = std::time::Instant::now();
             match hyperdu_core::scan_directory(root, &opt) {
                 Ok(map) => {
-                    let mut entries: Vec<(PathBuf, hyperdu_core::Stat)> = map.into_iter().collect();
-                    entries.sort_unstable_by(|a, b| post_order_cmp(&a.0, &b.0));
-                    let root_files = entries
-                        .iter()
-                        .find(|(p, _)| p == root)
-                        .map_or(0, |(_, s)| s.files);
+                    // A nested operand can itself be hidden by the first operand's depth.
+                    // Progress still counts every file from its unfiltered root entry.
+                    let root_files = map.get(root).map_or(0, |s| s.files);
+                    let entries = compat_rows(map.into_iter(), &roots, max_depth);
                     let print = || {
                         for (p, s) in entries {
-                            if p.as_os_str().is_empty() {
-                                continue;
-                            }
-                            // Hides the row, never the number: `s` came from a
-                            // full-depth walk, exactly as GNU du's -d does.
-                            if !within_display_depth(&p, &roots, max_depth) {
-                                continue;
-                            }
-                            let bytes = if args.apparent_size {
-                                s.logical
-                            } else {
-                                s.physical
-                            };
-                            let blocks = div_ceil(bytes, bs as u64);
-                            if print_time {
-                                outln!(
-                                    "{}\t{}\t{}",
-                                    blocks,
-                                    format_time(&p, time_kind, time_style),
-                                    p.display()
-                                );
-                            } else {
-                                outln!("{}\t{}", blocks, p.display());
-                            }
+                            print_row(&p, &s);
                         }
                     };
                     match &view {
@@ -1408,6 +1326,28 @@ fn parse_block_size(s: &str) -> Option<u64> {
 #[inline(always)]
 fn div_ceil(n: u64, d: u64) -> u64 {
     n.div_ceil(d)
+}
+
+/// Filter already rolled-up totals before sorting. A single-root scan can move
+/// its rows out of the map, while a merged scan borrows them across operands.
+fn compat_rows<P: AsRef<Path>, S>(
+    rows: impl Iterator<Item = (P, S)>,
+    roots: &[PathBuf],
+    max_depth: Option<u64>,
+) -> Vec<(P, S)> {
+    // Keep the exact preallocation for an unrestricted single-root scan.
+    let capacity = if max_depth.is_none() {
+        rows.size_hint().0
+    } else {
+        0
+    };
+    let mut visible = Vec::with_capacity(capacity);
+    visible.extend(rows.filter(|(p, _)| {
+        let path = p.as_ref();
+        !path.as_os_str().is_empty() && within_display_depth(path, roots, max_depth)
+    }));
+    visible.sort_unstable_by(|a, b| post_order_cmp(a.0.as_ref(), b.0.as_ref()));
+    visible
 }
 
 /// Whether `--max-depth` lets this row be printed.
@@ -1652,6 +1592,46 @@ mod display_depth_tests {
 
     fn roots() -> Vec<PathBuf> {
         vec![PathBuf::from("/r")]
+    }
+
+    #[test]
+    fn compat_filters_before_sorting_for_both_owned_and_borrowed_rows() {
+        use std::cell::Cell;
+
+        struct CheckedPath {
+            path: PathBuf,
+            visits: Cell<usize>,
+        }
+        impl AsRef<Path> for CheckedPath {
+            fn as_ref(&self) -> &Path {
+                self.visits.set(self.visits.get() + 1);
+                &self.path
+            }
+        }
+        let roots = [PathBuf::from("/r"), PathBuf::from("/r/a")];
+        let rows = ["/r", "/r/b", "/r/a/hidden", "/r/a", ""].map(|path| {
+            (
+                CheckedPath {
+                    path: path.into(),
+                    visits: Cell::new(0),
+                },
+                path,
+            )
+        });
+        let borrowed = compat_rows(rows.iter().map(|(p, s)| (p, s)), &roots, Some(1));
+        let expected = ["/r/a", "/r/b", "/r"];
+        assert_eq!(
+            borrowed.into_iter().map(|(_, s)| *s).collect::<Vec<_>>(),
+            expected
+        );
+        // A hidden row is examined once by the filter, never by the comparator.
+        assert_eq!(rows[2].0.visits.get(), 1);
+        assert_eq!(rows[4].0.visits.get(), 1);
+        let owned = compat_rows(rows.into_iter(), &roots, Some(1));
+        assert_eq!(
+            owned.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+            expected
+        );
     }
 
     /// Absence of the flag, not a value, is how du spells unlimited.
