@@ -5,7 +5,11 @@
 //! 200,000 files took 346 ms at one thread and 360 ms at sixteen. Once a
 //! directory has shown itself to be large, its remaining regular files are cut
 //! into batches that any idle worker takes. Small directories never get here.
-use std::{ffi::CStr, sync::Arc};
+use std::{
+    ffi::{CStr, OsStr},
+    os::unix::ffi::OsStrExt,
+    sync::{atomic::Ordering, Arc},
+};
 
 use crate::{
     common_ops::{calculate_physical_size, check_hardlink_duplicate, update_file_stats},
@@ -60,7 +64,7 @@ impl Pending {
         fd: libc::c_int,
         stat_cur: &mut Stat,
     ) {
-        if self.count == 0 {
+        if self.count == 0 || ctx.options.cancel.load(Ordering::Relaxed) {
             return;
         }
         let shared = match &self.fd {
@@ -120,13 +124,22 @@ fn run(
     );
     let mut counted = crate::platform::linux_helpers::FileCounter::new(opt);
     for raw in batch.names.split_inclusive(|&b| b == 0).take(batch.count) {
+        if opt.cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(name) = CStr::from_bytes_with_nul(raw) else {
             continue;
         };
         let name_bytes = name.to_bytes();
         if strict_accounting {
             match super::strict::metadata(fd, name, opt.follow_links) {
-                Ok(m) if m.is_dir() => {}
+                // A regular-file hint can be stale by the time the batch runs.
+                // Match inline strict traversal, including interactive deferral.
+                Ok(m) if m.is_dir() => {
+                    if opt.prune_depth == 0 || dctx.depth < opt.prune_depth {
+                        ctx.enqueue_dir(dir.join(OsStr::from_bytes(name_bytes)), dctx.depth + 1);
+                    }
+                }
                 Ok(m) => {
                     let duplicate = crate::common_ops::hardlink_candidate(opt, m.nlink)
                         && check_hardlink_duplicate(opt, m.dev, m.ino);
@@ -137,7 +150,6 @@ fn run(
                     }
                 }
                 Err(source) => {
-                    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
                     record_error(
                         opt,
                         &crate::error_handling::ScanError::IoError {
@@ -183,4 +195,111 @@ fn run(
         }
     }
     counted.flush(ctx, opt, dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{scheduler::Scheduler, CompatMode, IoProfile, Options};
+    use std::{fs, os::fd::AsRawFd, sync::atomic::AtomicU64};
+
+    // Drive the producer without consumers so a regression that silently
+    // disables batching cannot pass merely because the totals still match.
+    #[test]
+    fn only_parallel_non_gentle_scans_defer_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..=LARGE_AFTER {
+            fs::File::create(dir.path().join(i.to_string())).unwrap();
+        }
+        for (profile, threads, expected) in [
+            (IoProfile::Gentle, 2, 0),
+            (IoProfile::Balanced, 1, 0),
+            (IoProfile::Balanced, 2, 1),
+            (IoProfile::Throughput, 2, 1),
+        ] {
+            let options = Options {
+                threads,
+                io_profile: profile,
+                ..Options::default()
+            };
+            let workers = Scheduler::make_workers(threads);
+            let sched = Scheduler::new(&workers);
+            let ctx = ScanContext {
+                options: &options,
+                sched: &sched,
+                local: &workers[0],
+                total_files: &AtomicU64::new(0),
+                deferred: None,
+                unit: None,
+            };
+            let dctx = DirContext {
+                dir: dir.path(),
+                depth: 0,
+                resume: None,
+                batch: None,
+            };
+            let mut map = StatMap::default();
+            super::super::process_dir(&ctx, &dctx, &mut map);
+            assert_eq!(workers[0].len(), expected, "{profile:?} {threads}");
+            if let Some(job) = workers[0].pop() {
+                let batch = job.stat_batch.unwrap();
+                assert_eq!(batch.count, 1);
+                process_batch(&ctx, &dctx, &batch, &mut map);
+                sched.finish_job();
+            }
+            assert_eq!(map[dir.path()].files, LARGE_AFTER as u64 + 1);
+            assert!(sched.is_finished());
+        }
+    }
+
+    #[test]
+    fn strict_batch_observes_directory_replacement_depth_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let fd = fs::File::open(dir.path()).unwrap();
+        fs::create_dir(dir.path().join("moved")).unwrap();
+        fs::write(dir.path().join("data"), b"abc").unwrap();
+        let batch = StatBatch {
+            fd: Arc::new(BatchFd(-1)),
+            names: b"moved\0data\0".to_vec(),
+            count: 2,
+        };
+        for (depth, cancelled, expect_dir) in
+            [(0, false, true), (1, false, false), (0, true, false)]
+        {
+            let options = Options {
+                compat_mode: CompatMode::GnuStrict,
+                prune_depth: 1,
+                ..Options::default()
+            };
+            options.cancel.store(cancelled, Ordering::Relaxed);
+            let workers = Scheduler::make_workers(2);
+            let sched = Scheduler::new(&workers);
+            let ctx = ScanContext {
+                options: &options,
+                sched: &sched,
+                local: &workers[0],
+                total_files: &AtomicU64::new(0),
+                deferred: None,
+                unit: None,
+            };
+            let dctx = DirContext {
+                dir: dir.path(),
+                depth,
+                resume: None,
+                batch: Some(&batch),
+            };
+            let mut stat = Stat::default();
+            run(&ctx, &dctx, fd.as_raw_fd(), &batch, &mut stat);
+            assert_eq!(stat.files, u64::from(!cancelled));
+            assert_eq!(stat.logical, if cancelled { 0 } else { 3 });
+            let job = workers[0].pop();
+            assert_eq!(job.is_some(), expect_dir);
+            if let Some(job) = job {
+                assert_eq!(job.dir, dir.path().join("moved"));
+                assert_eq!(job.depth, 1);
+                sched.finish_job();
+            }
+            assert!(sched.is_finished());
+        }
+    }
 }
