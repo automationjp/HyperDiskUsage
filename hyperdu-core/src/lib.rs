@@ -1182,11 +1182,11 @@ fn run_worker(
             break;
         }
         let Some(Job {
+            stat_batch,
             dir,
             depth,
             resume,
             unit,
-            stat_batch,
         }) = sched.find_job(&local, &mut next)
         else {
             if !sched.wait_for_work(&backoff) {
