@@ -83,6 +83,7 @@ pub mod fs_strategy;
 /// storage are implemented; inotify integration awaits a product decision.
 /// See `docs/design/persistent-index.md`.
 pub mod index;
+mod interactive;
 pub mod memory_pool;
 mod options; // for OptionsBuilder
 mod platform;
@@ -939,22 +940,19 @@ pub fn scan_directory_mode(
         return Err(anyhow!("root does not exist: {}", root.display()));
     }
     let options = prepare_options(root, opt, effective_threads(opt));
-    let counter = Arc::new(AtomicU64::new(0));
-    let scanner: Arc<dyn FileSystemScanner> = Arc::new(platform_scanner());
+    let mut pool = interactive::Pool::new(options.clone())?;
     let deferred = Arc::new(DeferredDirs(std::sync::Mutex::new(Vec::new())));
-    let direct = run_interactive_phase(
+    let direct = pool.run(
         Job {
             dir: root.to_path_buf(),
             depth: 0,
             resume: None,
             unit: None,
         },
-        options.clone(),
-        counter.clone(),
-        scanner.clone(),
         Some(deferred.clone()),
     )?;
     if options.cancel.load(Ordering::Relaxed) {
+        drop(pool);
         emit(ScanEvent::Cancelled);
         return Ok(());
     }
@@ -971,16 +969,13 @@ pub fn scan_directory_mode(
         if options.cancel.load(Ordering::Relaxed) {
             break;
         }
-        let map = run_interactive_phase(
+        let map = pool.run(
             Job {
                 dir: child.clone(),
                 depth: 1,
                 resume: None,
                 unit: None,
             },
-            options.clone(),
-            counter.clone(),
-            scanner.clone(),
             None,
         )?;
         if options.cancel.load(Ordering::Relaxed) {
@@ -991,73 +986,13 @@ pub fn scan_directory_mode(
             map: rollup::rollup_child_to_parent(map),
         });
     }
+    drop(pool);
     emit(if options.cancel.load(Ordering::Relaxed) {
         ScanEvent::Cancelled
     } else {
         ScanEvent::Finished
     });
     Ok(())
-}
-
-fn run_interactive_phase(
-    start: Job,
-    options: Arc<Options>,
-    counter: Arc<AtomicU64>,
-    scanner: Arc<dyn FileSystemScanner>,
-    deferred: Option<Arc<DeferredDirs>>,
-) -> Result<StatMap> {
-    let workers = Scheduler::make_workers(options.threads);
-    let scheduler = Arc::new(Scheduler::new(&workers));
-    scheduler.push_high(start);
-    let mut handles = Vec::with_capacity(options.threads);
-    let mut failure = None;
-    let abort = Arc::new(AtomicBool::new(false));
-    for (i, local) in workers.into_iter().enumerate() {
-        let sched = scheduler.clone();
-        let opt = options.clone();
-        let count = counter.clone();
-        let scan = scanner.clone();
-        let capture = deferred.clone();
-        let worker_abort = abort.clone();
-        match std::thread::Builder::new()
-            .name(format!("hyperdu-i{i}"))
-            .spawn(move || {
-                #[cfg(target_os = "linux")]
-                pin_thread_if_requested(i);
-                run_worker(
-                    i,
-                    local,
-                    &sched,
-                    &opt,
-                    &count,
-                    scan.as_ref(),
-                    WorkerControl {
-                        deferred: capture.as_deref(),
-                        abort: Some(&worker_abort),
-                    },
-                )
-            }) {
-            Ok(handle) => handles.push(handle),
-            Err(error) => {
-                abort.store(true, Ordering::Relaxed);
-                failure = Some(anyhow!("failed to spawn scan worker: {error}"));
-                break;
-            }
-        }
-    }
-    let mut merged = StatMap::default();
-    for handle in handles {
-        match handle.join() {
-            Ok(part) => merge_into(&mut merged, part),
-            Err(_) => {
-                failure = Some(anyhow!("scan worker panicked"));
-            }
-        }
-    }
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    Ok(merged)
 }
 
 /// Prepare shared state for a scan: compiled options and a scheduler seeded with the root.
@@ -1139,7 +1074,7 @@ impl Drop for FinishOnDrop<'_> {
 /// Worker loop shared by the thread-based and rayon-based schedulers.
 fn run_worker(
     index: usize,
-    local: Worker<Job>,
+    local: &Worker<Job>,
     sched: &Scheduler,
     options: &Options,
     total_files: &AtomicU64,
@@ -1165,7 +1100,7 @@ fn run_worker(
             depth,
             resume,
             unit,
-        }) = sched.find_job(&local, &mut next)
+        }) = sched.find_job(local, &mut next)
         else {
             if !sched.wait_for_work(&backoff) {
                 break;
@@ -1178,7 +1113,7 @@ fn run_worker(
         let ctx = ScanContext {
             options,
             sched,
-            local: &local,
+            local,
             total_files,
             deferred: control.deferred,
             unit: unit.as_ref(),
@@ -1201,9 +1136,12 @@ fn run_worker(
             unit.finish(counters);
         }
         if outcome.is_err() {
-            // This worker is leaving and its deque goes with it. Release the
-            // jobs still queued there, or the in-flight count would never reach
-            // zero and the remaining workers would spin forever.
+            // A failed interactive phase must never publish a partial map or
+            // carry its pending work over to the next child.
+            if let Some(abort) = control.abort {
+                abort.store(true, Ordering::Relaxed);
+            }
+            // Release any queued jobs before this worker leaves.
             crate::error_handling::report_error(options, &dir, "scan worker panicked");
             while local.pop().is_some() {
                 sched.finish_job();
@@ -1296,7 +1234,7 @@ pub fn scan_directory_with(
                 pin_thread_if_requested(i);
                 run_worker(
                     i,
-                    local,
+                    &local,
                     &sched,
                     &options,
                     &total_files,
@@ -1346,7 +1284,7 @@ pub fn scan_directory_rayon(root: impl AsRef<Path>, opt: &Options) -> Result<Sta
                 s.spawn(move |_| {
                     let part = run_worker(
                         i,
-                        local,
+                        &local,
                         &sched,
                         &options,
                         &total_files,
