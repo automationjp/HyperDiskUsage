@@ -1,4 +1,7 @@
-use std::sync::atomic::Ordering;
+use std::{
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    sync::atomic::Ordering,
+};
 
 #[cfg(not(target_env = "musl"))]
 mod batch;
@@ -44,6 +47,11 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
         record_error(opt, &last_os_error_systemcall(dir, "open"));
         return;
     }
+    // SAFETY: open_dir_readonly just returned a new descriptor. Shared
+    // batches own a separate duplicate. Close ours on all exits, including
+    // unwinding from a progress callback while a batch is handled inline.
+    let directory = unsafe { OwnedFd::from_raw_fd(fd) };
+    let fd = directory.as_raw_fd();
     // Decide about this directory from its own descriptor rather than from a
     // `statx` the parent issued on its behalf. One `fstat` answers both
     // questions, the identity is the real one even when we arrived through a
@@ -68,7 +76,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
             // reported 5000 files.
             let already_seen = resume.is_none() && check_visited_directory(opt, dev, st_cur.st_ino);
             if leaves_root_fs || already_seen {
-                unsafe { libc::close(fd) };
                 return;
             }
             if strict_accounting && resume.is_none() {
@@ -78,7 +85,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
             // An unstatable directory cannot supply strict accounting or a
             // confirmed filesystem boundary.
             record_error(opt, &last_os_error_systemcall(dir, "fstat"));
-            unsafe { libc::close(fd) };
             return;
         }
     }
@@ -94,7 +100,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     if let Some(off) = resume {
         if unsafe { libc::lseek(fd, off as libc::off_t, libc::SEEK_SET) } < 0 {
             record_error(opt, &last_os_error_systemcall(dir, "lseek"));
-            unsafe { libc::close(fd) };
             return;
         }
     }
@@ -459,7 +464,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
                 if !opt.cancel.load(Ordering::Relaxed) {
                     ctx.enqueue_resume(dir.to_path_buf(), depth, d_off);
                 }
-                unsafe { libc::close(fd) };
                 return;
             }
         }
@@ -467,5 +471,4 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     #[cfg(not(target_env = "musl"))]
     pending.flush(ctx, dctx, fd, stat_cur);
     counted.flush(ctx, opt, dir);
-    unsafe { libc::close(fd) };
 }

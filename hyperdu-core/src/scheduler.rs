@@ -111,6 +111,15 @@ impl Scheduler {
         self.wake_one();
     }
 
+    /// Prefer local metadata reads once there is enough queued work for a
+    /// second wave. At most one producer per worker can pass this check before
+    /// publishing, so fewer than 3 * workers name batches can be outstanding.
+    /// Ordinary directories never wait for space in the job queue.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+    pub(crate) fn can_share_batch(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) < self.stealers.len().saturating_mul(2)
+    }
+
     /// Must be called exactly once after a job obtained via `find_job` is done.
     #[inline]
     pub fn finish_job(&self) {
