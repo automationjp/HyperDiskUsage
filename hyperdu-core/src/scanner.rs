@@ -57,14 +57,11 @@ pub fn parallel_scan(
             }
             crate::scan_directory_with(r, &opt_local, scanner.clone())
         })
-        .try_reduce(
-            || ahash::AHashMap::default(),
-            |mut acc, map| {
-                // Reuse the first nonempty map in each reduction branch.
-                crate::merge_into(&mut acc, map);
-                Ok(acc)
-            },
-        )
+        .try_reduce(ahash::AHashMap::default, |mut acc, map| {
+            // Reuse the first nonempty map in each reduction branch.
+            crate::merge_into(&mut acc, map);
+            Ok(acc)
+        })
 }
 
 /// Dynamic heuristic: choose between parallel_scan and sequential scan based on
