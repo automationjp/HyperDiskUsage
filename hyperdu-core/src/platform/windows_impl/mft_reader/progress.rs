@@ -15,6 +15,8 @@ impl<S: VolumeSource> MftReader<S> {
     /// Report before walking, at most every 256 records, and at successful end.
     /// Returning false aborts and drops the partial result. Extension I/O stays
     /// synchronous inside its base record; cancellation is checked between batches.
+    /// Required record failures stop the walk immediately. The returned prefix
+    /// is for diagnostics only; callers must check `is_complete` before use.
     pub(crate) fn entries_with_control(
         &mut self,
         mut keep_going: impl FnMut(ReadProgress) -> bool,
@@ -26,8 +28,18 @@ impl<S: VolumeSource> MftReader<S> {
             return None;
         }
         let mut out = Vec::new();
+        // Resolving the MFT's own extension records may already have failed.
+        if !self.complete {
+            return Some(out);
+        }
         for number in FIRST_USER_RECORD..self.record_count() {
-            if let Some(entry) = self.entry(number) {
+            let entry = self.entry(number);
+            if !self.complete {
+                // Inactive slots and intentionally excluded records also yield
+                // None. Only a permanent failure invalidates the whole scan.
+                return Some(out);
+            }
+            if let Some(entry) = entry {
                 progress.files += u64::from(!entry.is_directory);
                 out.push(entry);
             }
@@ -37,12 +49,10 @@ impl<S: VolumeSource> MftReader<S> {
                 return None;
             }
         }
-        if self.complete {
-            progress.finished = true;
-            if !keep_going(progress) {
-                self.complete = false;
-                return None;
-            }
+        progress.finished = true;
+        if !keep_going(progress) {
+            self.complete = false;
+            return None;
         }
         Some(out)
     }
