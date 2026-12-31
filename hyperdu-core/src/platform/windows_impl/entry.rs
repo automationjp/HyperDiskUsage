@@ -58,6 +58,10 @@ pub(super) struct DirState {
 
 impl DirState {
     pub fn new(dir: &Path, opt: &Options) -> Self {
+        Self::with_open_path(dir, opt, super::path::to_wide_for_open(dir))
+    }
+
+    pub fn with_open_path(dir: &Path, opt: &Options, open: Vec<u16>) -> Self {
         Self {
             // A parent that already shows a separator decides for itself; this
             // only settles the case where it shows none. du renders `/`, so the
@@ -69,6 +73,7 @@ impl DirState {
                 } else {
                     super::path::SLASH
                 },
+                open,
             ),
             files: 0,
             bytes: 0,
