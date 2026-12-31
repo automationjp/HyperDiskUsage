@@ -1014,7 +1014,12 @@ fn main() -> Result<()> {
             // Paths are absolute, so two roots cannot collide unless one
             // contains the other, in which case the inner one's entries are
             // identical and overwriting is correct.
-            map.extend(m);
+            if map.is_empty() {
+                // Keep the scan's allocation and hashes for the common single root.
+                map = m;
+            } else {
+                map.extend(m);
+            }
         }
         let dt = t0.elapsed();
         total_dt += dt;
@@ -1026,13 +1031,19 @@ fn main() -> Result<()> {
         // `--max-depth` trims the listing below. `total_stat` and `dirs_scanned`
         // are already summed and stay whole, which is the point: the `Total:`
         // line sits right above a `Disk: used=...` read from the filesystem.
-        map.retain(|p, _| within_display_depth(p, &roots, max_depth));
-        // `--csv` / `--json` save the directory rows from before the `--top`
-        // limit, so an export needs every row sorted (`0` = no limit) while the
-        // listing alone only needs the top ones. Keeping the limit when nothing
-        // is exported is what lets `top_by_physical` skip ordering the rest.
         let exporting = args.csv.is_some() || args.json.is_some() || args.verbose;
-        let v = hyperdu_core::top_by_physical(map, if exporting { 0 } else { args.top });
+        let v = if !exporting && args.top == 0 {
+            // No ranked rows are consumed. In top_by_physical, zero would
+            // instead request an unlimited sort of every directory.
+            drop(map);
+            Vec::new()
+        } else {
+            if max_depth.is_some() {
+                map.retain(|p, _| within_display_depth(p, &roots, max_depth));
+            }
+            // File exports include every visible row, even with --top 0.
+            hyperdu_core::top_by_physical(map, if exporting { 0 } else { args.top })
+        };
 
         outln!("Top {} under {} (physical desc):", args.top, root.display());
         for (i, (p, s)) in v.iter().take(args.top).enumerate() {
