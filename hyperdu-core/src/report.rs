@@ -21,6 +21,15 @@ struct Row<'a> {
 
 /// Write a JSON array without materializing a second copy of the rows.
 pub fn write_json(writer: impl Write, rows: &[(PathBuf, Stat)]) -> anyhow::Result<()> {
+    write_json_iter(writer, rows.iter())
+}
+
+/// Write borrowed rows in iterator order, including views sorted independently
+/// of the original storage.
+pub fn write_json_iter<'a>(
+    writer: impl Write,
+    rows: impl ExactSizeIterator<Item = &'a (PathBuf, Stat)>,
+) -> anyhow::Result<()> {
     let mut serializer = serde_json::Serializer::pretty(writer);
     let mut sequence = serializer.serialize_seq(Some(rows.len()))?;
     for (path, s) in rows {
@@ -38,6 +47,15 @@ pub fn write_json(writer: impl Write, rows: &[(PathBuf, Stat)]) -> anyhow::Resul
 /// Write path/logical/physical/files columns, prefixing formula-like CSV paths
 /// with an apostrophe for spreadsheet safety. JSON preserves the original path.
 pub fn write_csv(writer: impl Write, rows: &[(PathBuf, Stat)]) -> anyhow::Result<()> {
+    write_csv_iter(writer, rows.iter())
+}
+
+/// Write borrowed rows in iterator order with the same header, quoting and
+/// spreadsheet protection as [`write_csv`].
+pub fn write_csv_iter<'a>(
+    writer: impl Write,
+    rows: impl Iterator<Item = &'a (PathBuf, Stat)>,
+) -> anyhow::Result<()> {
     let mut writer = csv::Writer::from_writer(writer);
     writer.write_record(["path", "logical", "physical", "files"])?;
     for (path, s) in rows {
@@ -69,6 +87,42 @@ fn spreadsheet_text(value: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_views_match_slice_bytes_including_quotes_and_formula_prefixes() {
+        let rows = [
+            (PathBuf::from("=SUM(1,2)"), Stat::default()),
+            (
+                PathBuf::from("日本語,\"quoted\"\nline"),
+                Stat {
+                    logical: 7,
+                    physical: 16,
+                    files: 2,
+                },
+            ),
+        ];
+        let expected = [rows[1].clone(), rows[0].clone()];
+        let mut json = Vec::new();
+        let mut csv = Vec::new();
+        write_json(&mut json, &expected).unwrap();
+        write_csv(&mut csv, &expected).unwrap();
+        let mut borrowed_json = Vec::new();
+        let mut borrowed_csv = Vec::new();
+        write_json_iter(&mut borrowed_json, rows.iter().rev()).unwrap();
+        write_csv_iter(&mut borrowed_csv, rows.iter().rev()).unwrap();
+        assert_eq!(borrowed_json, json);
+        assert_eq!(borrowed_csv, csv);
+        let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed[1]["path"], "=SUM(1,2)");
+        let mut reader = csv::Reader::from_reader(csv.as_slice());
+        let mut records = reader.records();
+        assert_eq!(
+            &records.next().unwrap().unwrap()[0],
+            "日本語,\"quoted\"\nline"
+        );
+        assert_eq!(&records.next().unwrap().unwrap()[0], "'=SUM(1,2)");
+    }
+
     #[test]
     fn both_formats_preserve_special_path_characters_and_totals() {
         let rows = vec![(

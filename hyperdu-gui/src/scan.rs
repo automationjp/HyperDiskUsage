@@ -550,31 +550,34 @@ impl Model {
         total.files = total.files.saturating_sub(children.files);
         total
     }
-    /// Constant-time capture: cloning and sorting all rows belongs to the export worker.
+    /// Share the entries immediately. The export worker builds the sorted view.
     pub fn export_snapshot(&self) -> ExportSnapshot {
         ExportSnapshot {
             entries: Arc::clone(&self.entries),
-            root: self.root.clone(),
-            total: self.total_of(&self.root),
+            root: (self.root.clone(), self.total_of(&self.root)),
         }
     }
     #[cfg(test)]
     pub fn rows(&self) -> Vec<(PathBuf, Stat)> {
-        self.export_snapshot().rows()
+        // Keep the original owned export as a reference for the borrowed view.
+        let mut rows = self.entries.as_ref().clone();
+        rows.push((self.root.clone(), self.total_of(&self.root)));
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
     }
 }
 
 /// Immutable ownership of completed rows. Later scans cannot change an export.
 pub struct ExportSnapshot {
     entries: Arc<Vec<(PathBuf, Stat)>>,
-    root: PathBuf,
-    total: Stat,
+    root: (PathBuf, Stat),
 }
 impl ExportSnapshot {
-    /// Materialize and sort on the background thread, never on the UI thread.
-    pub fn rows(&self) -> Vec<(PathBuf, Stat)> {
-        let mut rows = self.entries.as_ref().clone();
-        rows.push((self.root.clone(), self.total));
+    /// Sort one pointer per row on the worker, leaving all paths and stats in place.
+    pub fn rows(&self) -> Vec<&(PathBuf, Stat)> {
+        let mut rows = Vec::with_capacity(self.entries.len() + 1);
+        rows.extend(self.entries.iter());
+        rows.push(&self.root);
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows
     }
@@ -598,6 +601,35 @@ pub fn test_handle(capacity: usize) -> (mpsc::SyncSender<Msg>, Handle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_borrows_the_root_and_stably_sorts_shared_rows() {
+        let mut model = Model::new(PathBuf::from("root"));
+        let empty = model.export_snapshot();
+        assert!(std::ptr::eq(empty.rows()[0], &empty.root));
+        model.apply(Update::Nodes(vec![
+            (0, PathBuf::from("root/z"), Stat::default(), false),
+            (1, PathBuf::from("root/a"), Stat::default(), false),
+            (
+                2,
+                PathBuf::from("root/a"),
+                Stat {
+                    files: 1,
+                    ..Stat::default()
+                },
+                false,
+            ),
+        ]));
+        let snapshot = model.export_snapshot();
+        assert!(Arc::ptr_eq(&snapshot.entries, &model.entries));
+        let rows = snapshot.rows();
+        assert_eq!(rows.len(), 4);
+        assert!(std::ptr::eq(rows[0], &snapshot.root));
+        for (actual, index) in rows[1..].iter().zip([1, 2, 0]) {
+            assert!(std::ptr::eq(*actual, &snapshot.entries[index]));
+        }
+    }
+
     #[test]
     fn options_and_invalid_patterns() {
         let p = Params {

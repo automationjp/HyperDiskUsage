@@ -89,11 +89,11 @@ fn save(snapshot: ExportSnapshot, path: PathBuf, format: Format, cancel: &Atomic
     if cancel.load(Ordering::Relaxed) {
         return Outcome::Cancelled;
     }
-    // Both the O(N) copy and O(N log N) sort happen here, on the export worker.
+    // The snapshot owns the backing rows until the worker finishes writing.
     let rows = snapshot.rows();
     match atomic_write(&path, cancel, |writer| match format {
-        Format::Json => hyperdu_core::report::write_json(writer, &rows),
-        Format::Csv => hyperdu_core::report::write_csv(writer, &rows),
+        Format::Json => hyperdu_core::report::write_json_iter(writer, rows.into_iter()),
+        Format::Csv => hyperdu_core::report::write_csv_iter(writer, rows.into_iter()),
     }) {
         Ok(true) => Outcome::Saved(path),
         Ok(false) => Outcome::Cancelled,
@@ -213,6 +213,11 @@ mod tests {
                 false,
             ),
         ]));
+        let expected = model.rows();
+        let mut expected_json = Vec::new();
+        let mut expected_csv = Vec::new();
+        hyperdu_core::report::write_json(&mut expected_json, &expected).unwrap();
+        hyperdu_core::report::write_csv(&mut expected_csv, &expected).unwrap();
         let json_snapshot = model.export_snapshot();
         let csv_snapshot = model.export_snapshot();
         model.apply(Update::Reset);
@@ -238,9 +243,11 @@ mod tests {
             Outcome::Saved(_)
         ));
         let json = fs::read_to_string(json).unwrap();
+        assert_eq!(json.as_bytes(), expected_json);
         assert!(json.find("root/a").unwrap() < json.find("root/z").unwrap());
         assert!(json.contains("\"logical\": 7"));
         let csv = fs::read_to_string(csv).unwrap();
+        assert_eq!(csv.as_bytes(), expected_csv);
         assert!(csv.starts_with("path,logical,physical,files"));
         assert!(csv.find("root/a").unwrap() < csv.find("root/z").unwrap());
     }
