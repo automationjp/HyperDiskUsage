@@ -57,18 +57,11 @@ pub fn parallel_scan(
             }
             crate::scan_directory_with(r, &opt_local, scanner.clone())
         })
-        .try_reduce(
-            || ahash::AHashMap::default(),
-            |mut acc, map| {
-                for (k, v) in map {
-                    let e = acc.entry(k).or_default();
-                    e.logical += v.logical;
-                    e.physical += v.physical;
-                    e.files += v.files;
-                }
-                Ok(acc)
-            },
-        )
+        .try_reduce(ahash::AHashMap::default, |mut acc, map| {
+            // Reuse the first nonempty map in each reduction branch.
+            crate::merge_into(&mut acc, map);
+            Ok(acc)
+        })
 }
 
 /// Dynamic heuristic: choose between parallel_scan and sequential scan based on
@@ -92,22 +85,8 @@ pub fn auto_parallel_scan(
     if matches!(opt.heuristics_mode, InnerOnly) || n_roots == 1 {
         return scan_roots_sequentially(roots, opt);
     }
-    // Initial probe: estimate top-level width for a few roots (fast read_dir)
-    let mut total_width: usize = 0;
-    let sample_n = std::cmp::min(4, n_roots);
-    for r in roots.iter().take(sample_n) {
-        total_width += estimate_root_width(r, 200);
-    }
-    let avg_width = if sample_n > 0 {
-        total_width / sample_n
-    } else {
-        0
-    };
-    // Auto: prefer outer parallelism when many roots or small per-root threads, unless width is very large
-    if n_roots >= cpus / 2 || opt.threads <= 2 {
-        if avg_width < 4096 {
-            return parallel_scan(roots, opt);
-        }
+    if prefer_outer(&roots, cpus, opt.threads, estimate_root_width) {
+        return parallel_scan(roots, opt);
     }
     // Narrow trees without enough roots and wide trees both use full inner
     // parallelism, but every requested root must still be scanned.
@@ -125,25 +104,52 @@ fn scan_roots_sequentially(
         let map = crate::scan_directory_rayon(&r, opt)?;
         #[cfg(not(feature = "rayon-inner"))]
         let map = crate::scan_directory(&r, opt)?;
-        for (k, v) in map {
-            let e = acc.entry(k).or_default();
-            e.logical += v.logical;
-            e.physical += v.physical;
-            e.files += v.files;
-        }
+        crate::merge_into(&mut acc, map);
     }
     Ok(acc)
 }
 
 #[cfg(feature = "rayon-par")]
-fn estimate_root_width(root: &std::path::Path, budget_ms: u64) -> usize {
+const WIDTH_CAP: usize = 8192;
+
+/// Preserve the original mean-width decision without reading a directory
+/// when its width cannot affect the outcome.
+#[cfg(feature = "rayon-par")]
+fn prefer_outer(
+    roots: &[std::path::PathBuf],
+    cpus: usize,
+    threads: usize,
+    mut measure: impl FnMut(&std::path::Path, usize) -> usize,
+) -> bool {
+    if roots.len() < cpus / 2 && threads > 2 {
+        return false;
+    }
+    let samples = &roots[..roots.len().min(4)];
+    let mut remaining = 4096 * samples.len();
+    for (i, root) in samples.iter().enumerate() {
+        // Any larger count would give the same answer. Stop at the cut-off
+        // even in the middle of probing a very wide root.
+        let width = measure(root, remaining.min(WIDTH_CAP));
+        if width >= remaining {
+            return false;
+        }
+        remaining -= width;
+        if remaining > (samples.len() - i - 1) * WIDTH_CAP {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "rayon-par")]
+fn estimate_root_width(root: &std::path::Path, limit: usize) -> usize {
     use std::time::{Duration, Instant};
     let t0 = Instant::now();
     let mut n = 0usize;
     if let Ok(mut rd) = std::fs::read_dir(root) {
         while let Some(Ok(_)) = rd.next() {
             n += 1;
-            if t0.elapsed() >= Duration::from_millis(budget_ms) || n >= 8192 {
+            if t0.elapsed() >= Duration::from_millis(200) || n >= limit {
                 break;
             }
         }
@@ -437,6 +443,73 @@ mod tests {
         assert_eq!(s_root.files, 1);
         assert_eq!(s_root.logical, 5);
     }
+
+    #[cfg(feature = "rayon-par")]
+    #[test]
+    fn width_probe_skips_decided_roots_and_preserves_the_mean_threshold() {
+        let roots = vec![PathBuf::from("root"); 5];
+        assert!(!prefer_outer(&roots, 16, 4, |_, _| panic!(
+            "unnecessary probe"
+        )));
+
+        let mut probes = 0;
+        assert!(!prefer_outer(&roots, 4, 2, |_, cap| {
+            probes += 1;
+            cap
+        }));
+        assert_eq!(probes, 2);
+        let mut probes = 0;
+        assert!(prefer_outer(&roots, 4, 2, |_, _| {
+            probes += 1;
+            0
+        }));
+        assert_eq!(probes, 3);
+
+        let samples = [0, 1, 4095, 4096, 4097, 8191, WIDTH_CAP];
+        for n in 2usize..=5 {
+            let k = n.min(4);
+            for mut code in 0..samples.len().pow(k as u32) {
+                let values: Vec<_> = (0..k)
+                    .map(|_| {
+                        let value = samples[code % samples.len()];
+                        code /= samples.len();
+                        value
+                    })
+                    .collect();
+                let expected = values.iter().sum::<usize>() / k < 4096;
+                let mut widths = values.iter();
+                let actual = prefer_outer(&roots[..n], 16, 2, |_, cap| {
+                    assert!((1..=WIDTH_CAP).contains(&cap));
+                    (*widths.next().unwrap()).min(cap)
+                });
+                assert_eq!(actual, expected, "{values:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "rayon-par")]
+    #[test]
+    fn both_parallel_plans_sum_overlapping_roots() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().to_path_buf();
+        let child = parent.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("data"), b"xyz").unwrap();
+        for mode in [
+            crate::HeuristicsMode::InnerOnly,
+            crate::HeuristicsMode::OuterOnly,
+        ] {
+            let opt = Options {
+                heuristics_mode: mode,
+                threads: 2,
+                ..Options::default()
+            };
+            let map = auto_parallel_scan(vec![parent.clone(), child.clone()], &opt).unwrap();
+            assert_eq!((map[&parent].files, map[&parent].logical), (1, 3));
+            assert_eq!((map[&child].files, map[&child].logical), (2, 6));
+        }
+    }
+
     #[cfg(feature = "rayon-par")]
     #[test]
     fn inner_only_scans_every_requested_root() {
