@@ -393,7 +393,7 @@ impl Model {
         if self.cancelled() {
             return Prepared::default();
         }
-        self.set_node(id, path.clone(), stat, false);
+        self.store_node(id, path.as_path(), stat, false);
         prepared.nodes.push((id, path, stat, false));
         self.children.insert(self.root.clone(), orders.clone());
         prepared.parents.push((self.root.clone(), orders));
@@ -429,16 +429,22 @@ impl Model {
             if nodes.len() % CHUNK_NODES == 0 && self.cancelled() {
                 break;
             }
-            let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            let Some(parent) = path.parent() else {
                 continue;
             };
-            let indices = touched
-                .entry(parent)
-                .or_insert_with(|| self.children_of(path.parent().unwrap()).to_vec());
+            // Most siblings share a parent. Only allocate its key when
+            // opening the group, not for each lookup in the same group.
+            let indices = if let Some(ids) = touched.get_mut(parent) {
+                ids
+            } else {
+                touched
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| self.children_of(parent).to_vec())
+            };
             let existing = self.paths.get(&path).copied();
             let index = existing.unwrap_or(self.entries.len() as u32);
             let pending = self.pending.contains(&path);
-            self.set_node(index, path.clone(), stat, pending);
+            self.store_node(index, path.as_path(), stat, pending);
             if existing.is_none() {
                 indices.push(index);
             }
@@ -466,6 +472,12 @@ impl Model {
         Prepared { nodes, parents }
     }
     fn set_node(&mut self, index: u32, path: PathBuf, stat: Stat, pending: bool) {
+        // The UI owns the queued path and can transfer it into the new entry.
+        self.store_node(index, path, stat, pending);
+    }
+    // Workers borrow the path they still need to send. Updating a known row
+    // by ID does not materialize another owned path on either side.
+    fn store_node(&mut self, index: u32, path: impl Into<PathBuf>, stat: Stat, pending: bool) {
         let old = if (index as usize) < self.entries.len() {
             std::mem::replace(
                 &mut Arc::make_mut(&mut self.entries)[index as usize].1,
@@ -477,20 +489,26 @@ impl Model {
                 self.entries.len(),
                 "ordered display node IDs"
             );
+            let path = path.into();
             self.paths.insert(path.clone(), index);
-            Arc::make_mut(&mut self.entries).push((path.clone(), stat));
+            Arc::make_mut(&mut self.entries).push((path, stat));
             Stat::default()
         };
+        let path = &self.entries[index as usize].0;
         if let Some(parent) = path.parent() {
-            let sum = self.child_sums.entry(parent.to_path_buf()).or_default();
+            let sum = if let Some(sum) = self.child_sums.get_mut(parent) {
+                sum
+            } else {
+                self.child_sums.entry(parent.to_path_buf()).or_default()
+            };
             sum.files = sum.files.saturating_sub(old.files) + stat.files;
             sum.logical = sum.logical.saturating_sub(old.logical) + stat.logical;
             sum.physical = sum.physical.saturating_sub(old.physical) + stat.physical;
         }
-        if pending {
-            self.pending.insert(path);
-        } else {
-            self.pending.remove(&path);
+        if !pending {
+            self.pending.remove(path);
+        } else if !self.pending.contains(path) {
+            self.pending.insert(path.clone());
         }
     }
     pub fn apply(&mut self, update: Update) {
@@ -658,6 +676,74 @@ mod tests {
         assert!(!o.compute_physical);
         assert_eq!(o.prefetch, Some(false));
     }
+    #[test]
+    fn received_paths_move_into_rows_and_replacements_keep_their_identity() {
+        let root = PathBuf::from("root");
+        let path = root.join("資料");
+        let pointer = path.as_os_str().as_encoded_bytes().as_ptr();
+        let mut model = Model::new(root.clone());
+        model.apply(Update::Nodes(vec![(0, path, Stat::default(), true)]));
+        let child = root.join("資料");
+        assert!(model.is_pending(&child));
+        assert_eq!(
+            model.entry(0).0.as_os_str().as_encoded_bytes().as_ptr(),
+            pointer
+        );
+
+        // Existing rows already have both a display path and a lookup key.
+        // Replacing a stat should not materialize another owned path.
+        struct UnusedPath;
+        impl From<UnusedPath> for PathBuf {
+            fn from(_: UnusedPath) -> Self {
+                panic!("allocated a replacement path");
+            }
+        }
+        model.store_node(
+            0,
+            UnusedPath,
+            Stat {
+                logical: 7,
+                physical: 11,
+                files: 3,
+            },
+            false,
+        );
+        assert_eq!(
+            model.entry(0).0.as_os_str().as_encoded_bytes().as_ptr(),
+            pointer
+        );
+        assert!(!model.is_pending(&child));
+        assert_eq!(model.paths[&child], 0);
+        assert_eq!(model.total_of(&root).files, 3);
+
+        let snapshot = model.export_snapshot();
+        let sibling = root.join("sibling");
+        model.store_node(
+            1,
+            sibling.as_path(),
+            Stat {
+                files: 4,
+                ..Stat::default()
+            },
+            false,
+        );
+        model.store_node(
+            0,
+            child.as_path(),
+            Stat {
+                files: 2,
+                ..Stat::default()
+            },
+            false,
+        );
+        assert_eq!(model.paths[&sibling], 1);
+        assert_eq!(model.total_of(&root).files, 6);
+        assert_eq!(model.total_of(&root).physical, 0);
+        assert_eq!(model.child_sums.len(), 1);
+        assert_eq!(snapshot.rows().len(), 2);
+        assert_eq!(snapshot.entries[0].1.files, 3);
+    }
+
     #[test]
     fn placeholders_are_replaced_and_direct_files_have_no_fake_path() {
         let root = PathBuf::from("root");
