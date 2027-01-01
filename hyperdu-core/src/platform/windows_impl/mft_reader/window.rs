@@ -30,11 +30,13 @@ impl ReadWindow {
 }
 
 impl<S: VolumeSource> MftReader<S> {
-    pub(super) fn raw_record(&mut self, number: u64, prefetch: bool) -> Option<Vec<u8>> {
+    /// Always overwrite an entire record before the caller sees success.
+    /// A failed read can leave a mixture of bytes from different records.
+    pub(super) fn raw_record(&mut self, number: u64, prefetch: bool, buf: &mut [u8]) -> Option<()> {
         let size = self.geometry.record_size as usize;
         let mut logical = number.checked_mul(size as u64)?;
         let cluster = self.geometry.cluster_size() as u64;
-        let mut buf = vec![0; size];
+        debug_assert_eq!(buf.len(), size);
         let mut filled = 0;
         while filled < size {
             if let Some(at) = logical.checked_sub(self.window.start) {
@@ -85,6 +87,6 @@ impl<S: VolumeSource> MftReader<S> {
             logical = logical.checked_add(take as u64)?;
             filled += take;
         }
-        Some(buf)
+        Some(())
     }
 }
