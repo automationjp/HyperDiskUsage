@@ -1425,6 +1425,34 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_first_extent_is_retained_and_duplicate_streams_are_rejected() {
+        for duplicate in [false, true] {
+            let mut rec = blank_record(1, 1);
+            let p = push_file_name(&mut rec, 64, ROOT_RECORD, "streams");
+            let p = push_nonresident_data(&mut rec, p, 4096, 3000);
+            let p = named_data(&mut rec, p, "ads", 8192, 8000);
+            let end = if duplicate {
+                push_nonresident_data(&mut rec, p, 4096, 1000)
+            } else {
+                named_data(&mut rec, p, "more", 4096, 1000)
+            };
+            set_used(&mut rec, end as u32);
+            let mut reader = MftReader::open(volume(with_metadata_records(vec![rec], 5))).unwrap();
+            let entry = reader.entry(16);
+            if duplicate {
+                assert!(entry.is_none());
+                assert!(!reader.is_complete());
+            } else {
+                let entry = entry.unwrap();
+                assert_eq!(entry.sizes.real_size, 3000);
+                assert_eq!(entry.sizes.allocated_size, 4096);
+                assert_eq!(entry.size_source.named_stream_bytes, 12288);
+                assert!(reader.is_complete());
+            }
+        }
+    }
+
+    #[test]
     fn issue41_data_in_extension_replaces_stale_filename_sizes() {
         let mut base = blank_record(1, 1);
         let p = push_file_name(&mut base, 64, ROOT_RECORD, "growing");
