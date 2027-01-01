@@ -175,12 +175,7 @@ mod tests {
         let write = |dir: &Path, size| {
             let file = dir.join("data");
             fs::write(&file, vec![0x5a; size]).unwrap();
-            let metadata = fs::metadata(&file).unwrap();
-            if cfg!(all(target_arch = "x86_64", target_env = "musl")) {
-                metadata.len()
-            } else {
-                metadata.blocks() * 512
-            }
+            fs::metadata(&file).unwrap().blocks() * 512
         };
         let a = write(root, 1025);
         let b = write(&branch, 8193);

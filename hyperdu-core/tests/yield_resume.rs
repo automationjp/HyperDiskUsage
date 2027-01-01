@@ -100,7 +100,7 @@ fn follow_links_still_dedupes_a_real_revisit() {
 /// Small read windows must preserve resume cookies even when long names
 /// span many kernel reads. Check every byte and progress value, not only
 /// the file count.
-#[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn short_read_windows_preserve_mixed_name_totals_and_progress() {
     use std::sync::Arc;
@@ -155,6 +155,48 @@ fn filtered_slices_preserve_sparse_and_dense_results() {
             assert_eq!(stat.files, files);
             let counts = (stat.logical, stat.physical, stat.files);
             assert_eq!(counts, *expected.get_or_insert(counts));
+            assert_eq!(opt.error_count.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+/// A second name for a sparse inode can arrive after a resume. Charge its
+/// actual blocks once by default, twice when counting links, and add the
+/// directory itself just once under either strict policy.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn resumed_hardlinks_preserve_allocated_sizes_and_strict_directory_cost() {
+    use std::os::unix::fs::MetadataExt;
+
+    use hyperdu_core::CompatMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("sparse");
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(8 * 1024 * 1024)
+        .unwrap();
+    fs::hard_link(&file, root.join("alias")).unwrap();
+    let metadata = fs::metadata(&file).unwrap();
+    let directory_bytes = fs::metadata(root).unwrap().blocks() * 512;
+    for (compat_mode, overhead) in [
+        (CompatMode::HyperDU, 0),
+        (CompatMode::GnuStrict, directory_bytes),
+        (CompatMode::PosixStrict, directory_bytes),
+    ] {
+        for (count_hardlinks, copies) in [(false, 1), (true, 2)] {
+            let opt = Options {
+                threads: 2,
+                compat_mode,
+                count_hardlinks,
+                ..Default::default()
+            };
+            opt.dir_yield_every.store(1, Ordering::Relaxed);
+            let total = scan_directory(root, &opt).unwrap()[root];
+            assert_eq!(total.files, copies);
+            assert_eq!(total.logical, copies * metadata.len());
+            assert_eq!(total.physical, overhead + copies * metadata.blocks() * 512);
             assert_eq!(opt.error_count.load(Ordering::Relaxed), 0);
         }
     }

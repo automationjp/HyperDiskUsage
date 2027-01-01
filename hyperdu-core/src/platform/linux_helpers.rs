@@ -1,6 +1,5 @@
 use std::{
     ffi::{CString, OsStr},
-    mem::MaybeUninit,
     os::unix::ffi::OsStrExt,
     path::Path,
 };
@@ -102,7 +101,7 @@ pub fn do_statx(
     mask: u32,
 ) -> Option<libc::statx> {
     let c_name = CString::new(pathname).ok()?;
-    let mut stx = MaybeUninit::<libc::statx>::uninit();
+    let mut stx = std::mem::MaybeUninit::<libc::statx>::uninit();
 
     let rc = unsafe {
         libc::statx(
@@ -167,8 +166,7 @@ pub fn check_one_file_system(
             )
         };
         if rc == 0 {
-            let dev = st.st_dev as u64;
-            return dev == parent_dev;
+            return packed_dev(st.st_dev) == parent_dev;
         }
         false
     }
@@ -302,12 +300,12 @@ pub fn get_entry_stats(
         logical
     };
 
-    let mode = st.st_mode as u32;
+    let mode = st.st_mode;
     Some(EntryStats {
         logical,
         physical,
-        dev: st.st_dev as u64,
-        ino: st.st_ino as u64,
+        dev: packed_dev(st.st_dev),
+        ino: st.st_ino,
         is_dir: (mode & libc::S_IFMT) == libc::S_IFDIR,
         is_reg: (mode & libc::S_IFMT) == libc::S_IFREG,
     })

@@ -1,6 +1,8 @@
-//! Metadata required for exact sizes on glibc, including strict accounting.
+//! Metadata for exact accounting. musl uses the descriptor-relative fstatat
+//! path directly, and glibc uses it when statx cannot supply every field.
 use std::{ffi::CStr, io};
 
+#[cfg(not(target_env = "musl"))]
 const REQUIRED: u32 = libc::STATX_TYPE
     | libc::STATX_MODE
     | libc::STATX_SIZE
@@ -32,8 +34,10 @@ impl Metadata {
 /// hint can be stale by the time its name reaches another worker.
 pub(super) struct Query {
     pub strict: bool,
-    mask: u32,
     flags: libc::c_int,
+    #[cfg(not(target_env = "musl"))]
+    mask: u32,
+    #[cfg(not(target_env = "musl"))]
     scratch: libc::statx,
 }
 
@@ -43,29 +47,44 @@ impl Query {
             opt.compat_mode,
             crate::CompatMode::GnuStrict | crate::CompatMode::PosixStrict
         );
-        let mut mask = libc::STATX_TYPE | libc::STATX_SIZE;
-        let mut flags = flags(opt.follow_links);
-        if strict {
-            mask = REQUIRED;
-        } else {
-            flags |= libc::AT_STATX_DONT_SYNC;
-            if opt.compute_physical {
-                mask |= libc::STATX_BLOCKS;
-            }
-            if !opt.count_hardlinks {
-                mask |= libc::STATX_INO | libc::STATX_NLINK;
-            }
+        let flags = flags(opt.follow_links);
+        #[cfg(target_env = "musl")]
+        {
+            Self { strict, flags }
         }
-        Self {
-            strict,
-            mask,
-            flags,
-            // SAFETY: statx consists of integer fields. Initialize once per
-            // private query, including fields a filesystem may omit.
-            scratch: unsafe { std::mem::zeroed() },
+        #[cfg(not(target_env = "musl"))]
+        {
+            let mut mask = libc::STATX_TYPE | libc::STATX_SIZE;
+            let mut flags = flags;
+            if strict {
+                mask = REQUIRED;
+            } else {
+                flags |= libc::AT_STATX_DONT_SYNC;
+                if opt.compute_physical {
+                    mask |= libc::STATX_BLOCKS;
+                }
+                if !opt.count_hardlinks {
+                    mask |= libc::STATX_INO | libc::STATX_NLINK;
+                }
+            }
+            Self {
+                strict,
+                mask,
+                flags,
+                // SAFETY: statx consists of integer fields. Initialize once per
+                // private query, including fields a filesystem may omit.
+                scratch: unsafe { std::mem::zeroed() },
+            }
         }
     }
 
+    #[cfg(target_env = "musl")]
+    #[inline]
+    pub fn metadata(&mut self, fd: libc::c_int, name: &CStr) -> io::Result<Metadata> {
+        fallback(fd, name, self.flags)
+    }
+
+    #[cfg(not(target_env = "musl"))]
     #[inline]
     pub fn metadata(&mut self, fd: libc::c_int, name: &CStr) -> io::Result<Metadata> {
         // SAFETY: name lives through the call and the output is exclusively
@@ -91,6 +110,7 @@ fn flags(follow_links: bool) -> libc::c_int {
         }
 }
 
+#[cfg(not(target_env = "musl"))]
 #[inline]
 fn statx_or_fstatat(
     fd: libc::c_int,
@@ -111,25 +131,17 @@ fn statx_or_fstatat(
             });
         }
     }
-    fallback(fd, name, flags)
+    fallback(fd, name, flags & !libc::AT_STATX_DONT_SYNC)
 }
 
-#[cold]
+#[cfg_attr(not(target_env = "musl"), cold)]
 fn fallback(fd: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<Metadata> {
     // The fallback must preserve follow policy, inode identity and allocated
     // blocks. Using logical length here would overcount sparse files.
     // SAFETY: libc::stat is a C integer-only output structure; zero is valid.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: CStr supplies a live NUL-terminated name, and st is writable.
-    if unsafe {
-        libc::fstatat(
-            fd,
-            name.as_ptr(),
-            &mut st,
-            flags & !libc::AT_STATX_DONT_SYNC,
-        )
-    } != 0
-    {
+    if unsafe { libc::fstatat(fd, name.as_ptr(), &mut st, flags) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(Metadata {
@@ -144,7 +156,9 @@ fn fallback(fd: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<Meta
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::CString, fs, os::unix::fs::symlink};
+    use std::fs;
+    #[cfg(not(target_env = "musl"))]
+    use std::{ffi::CString, os::unix::fs::symlink};
 
     use super::*;
 
@@ -177,6 +191,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_env = "musl"))]
     #[test]
     fn normal_query_falls_back_only_for_fields_used_by_this_scan() {
         use std::os::fd::AsRawFd;
@@ -217,6 +232,7 @@ mod tests {
         assert_eq!(strict.flags & libc::AT_STATX_DONT_SYNC, 0);
     }
 
+    #[cfg(not(target_env = "musl"))]
     #[test]
     fn complete_statx_preserves_zero_blocks_without_fallback() {
         let mut stx: libc::statx = unsafe { std::mem::zeroed() };
@@ -237,6 +253,7 @@ mod tests {
         assert!(!md.is_dir());
     }
 
+    #[cfg(not(target_env = "musl"))]
     #[test]
     fn failed_or_incomplete_statx_falls_back_with_sparse_identity_and_link_policy() {
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
@@ -293,6 +310,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_env = "musl"))]
     #[test]
     fn fallback_failure_preserves_errno_and_dangling_link_policy() {
         use std::os::unix::ffi::OsStrExt;
