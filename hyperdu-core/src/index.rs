@@ -362,12 +362,22 @@ impl Index {
     /// rather than returning what it managed to read. A partial index reports
     /// directories as smaller than they are while looking complete.
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        Self::read_from(file, meta.is_file().then_some(meta.len()))
+    }
+
+    fn read_from(mut reader: impl std::io::Read, len: Option<u64>) -> std::io::Result<Self> {
         use std::io::{Error, ErrorKind};
 
-        let bytes = std::fs::read(path)?;
         let bad = |msg: &str| Error::new(ErrorKind::InvalidData, msg.to_string());
-
-        if bytes.len() < 20 || &bytes[0..8] != MAGIC {
+        let truncated = |e: Error| match e.kind() {
+            ErrorKind::UnexpectedEof => bad("truncated hyperdu index"),
+            _ => e,
+        };
+        let mut bytes = [0; 20];
+        reader.read_exact(&mut bytes).map_err(truncated)?;
+        if &bytes[0..8] != MAGIC {
             return Err(bad("not a hyperdu index"));
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -386,55 +396,74 @@ impl Index {
                     .ok_or_else(|| bad("entry count overflows"))?,
             )
             .ok_or_else(|| bad("entry count overflows"))?;
-        if bytes.len() != want {
-            return Err(bad(&format!(
-                "index is {} bytes, expected {want} for {count} entries",
-                bytes.len()
-            )));
+        if let Some(actual) = len {
+            if actual != want as u64 {
+                return Err(bad(&format!(
+                    "index is {actual} bytes, expected {want} for {count} entries"
+                )));
+            }
         }
 
         let mut ix = Index::new();
-        // Reserve only after the checked byte length matches the whole file.
-        ix.entries.reserve(count);
-        ix.parents.reserve(count.saturating_sub(1));
-        let mut max_generation = 0u64;
-        let mut pos = 20usize;
-        for _ in 0..count {
-            let u = |off: usize| -> u64 {
-                u64::from_le_bytes(bytes[pos + off..pos + off + 8].try_into().unwrap())
-            };
-            // Layout, in the order `save` writes it: dev, ino, own_bytes,
-            // own_files, subtree_bytes, subtree_files, generation (7 u64s),
-            // then the state byte with padding, then the parent's dev and ino.
-            let key = (u(0), u(8));
-            let state = Freshness::from_byte(bytes[pos + 56])
-                .ok_or_else(|| bad("unknown freshness value"))?;
-            let entry = DirEntry {
-                own_bytes: u(16),
-                own_files: u(24),
-                subtree_bytes: u(32),
-                subtree_files: u(40),
-                generation: u(48),
-                // No watcher covered the time between save and reload.
-                state: match state {
-                    Freshness::Fresh => Freshness::Stale,
-                    other => other,
-                },
-            };
-            max_generation = max_generation.max(entry.generation);
-            if key == (0, 0) || ix.entries.insert(key, entry).is_some() {
-                return Err(bad("invalid or duplicate directory identity"));
-            }
-
-            let parent = (u(64), u(72));
-            // (0, 0) is the sentinel for "no parent recorded"; a real inode
-            // pair never has both halves zero.
-            if parent != (0, 0) {
-                ix.parents.insert(key, parent);
-            }
-            pos += ENTRY_BYTES + 16;
+        // Bound the initial reservation even for sparse files; a stream
+        // without a known length may only claim space as records arrive.
+        if len.is_some() {
+            let initial = count.min(1 << 20);
+            ix.entries.reserve(initial);
+            ix.parents.reserve(initial.saturating_sub(1));
         }
-        drop(bytes);
+        let mut max_generation = 0u64;
+        const ROW: usize = ENTRY_BYTES + 16;
+        let mut block = vec![0; count.min(SAVE_BLOCK_ENTRIES) * ROW];
+        let mut remaining = count;
+        while remaining > 0 {
+            let rows = remaining.min(SAVE_BLOCK_ENTRIES);
+            let chunk = &mut block[..rows * ROW];
+            reader.read_exact(chunk).map_err(truncated)?;
+            remaining -= rows;
+            for row in chunk.chunks_exact(ROW) {
+                let u = |off: usize| -> u64 {
+                    u64::from_le_bytes(row[off..off + 8].try_into().unwrap())
+                };
+                // Layout, in the order `save` writes it: dev, ino, own_bytes,
+                // own_files, subtree_bytes, subtree_files, generation (7 u64s),
+                // then the state byte with padding, then the parent's dev and ino.
+                let key = (u(0), u(8));
+                let state =
+                    Freshness::from_byte(row[56]).ok_or_else(|| bad("unknown freshness value"))?;
+                let entry = DirEntry {
+                    own_bytes: u(16),
+                    own_files: u(24),
+                    subtree_bytes: u(32),
+                    subtree_files: u(40),
+                    generation: u(48),
+                    // No watcher covered the time between save and reload.
+                    state: match state {
+                        Freshness::Fresh => Freshness::Stale,
+                        other => other,
+                    },
+                };
+                max_generation = max_generation.max(entry.generation);
+                if key == (0, 0) || ix.entries.insert(key, entry).is_some() {
+                    return Err(bad("invalid or duplicate directory identity"));
+                }
+
+                let parent = (u(64), u(72));
+                // (0, 0) is the sentinel for "no parent recorded"; a real inode
+                // pair never has both halves zero.
+                if parent != (0, 0) {
+                    ix.parents.insert(key, parent);
+                }
+            }
+        }
+        drop(block);
+        // A writer could have appended data after metadata() or the source
+        // could be a stream. Do not accept an extra record or trailing byte.
+        match reader.read_exact(&mut [0]) {
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {}
+            Err(err) => return Err(err),
+            Ok(()) => return Err(bad("trailing bytes in hyperdu index")),
+        }
         // Continue numbering above anything already stored, so an update after
         // a reload cannot reuse a generation.
         ix.generation = max_generation;
@@ -935,6 +964,52 @@ mod tests {
 
         let err = Index::load(&path).expect_err("must refuse");
         assert!(err.to_string().contains("version"));
+    }
+
+    #[test]
+    fn reader_bounds_each_request_and_handles_short_reads_across_block_edges() {
+        use std::io::{self, Read};
+
+        struct Short<'a>(&'a [u8]);
+        impl Read for Short<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(buf.len() <= SAVE_BLOCK_ENTRIES * 80);
+                let n = buf.len().min(113);
+                self.0.read(&mut buf[..n])
+            }
+        }
+
+        let ix = wide_index(SAVE_BLOCK_ENTRIES * 2);
+        let mut data = Vec::new();
+        ix.write_blocks(|bytes| {
+            data.extend_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap();
+        let len = data.len() as u64;
+        for advertised in [Some(len), None] {
+            let read = Index::read_from(Short(&data), advertised).unwrap();
+            assert_eq!(read.len(), ix.len());
+            assert_eq!(read.parents, ix.parents);
+            assert!(Index::read_from(Short(&data[..data.len() - 1]), advertised).is_err());
+            data.push(0);
+            assert!(Index::read_from(Short(&data), advertised).is_err());
+            data.pop();
+        }
+    }
+
+    #[test]
+    fn reader_rejects_a_duplicate_identity_in_a_later_block() {
+        let ix = wide_index(SAVE_BLOCK_ENTRIES);
+        let mut data = Vec::new();
+        ix.write_blocks(|bytes| {
+            data.extend_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap();
+        data.copy_within(20..36, 20 + SAVE_BLOCK_ENTRIES * 80);
+        let err = Index::read_from(data.as_slice(), Some(data.len() as u64)).unwrap_err();
+        assert!(err.to_string().contains("duplicate"));
     }
 
     #[test]
