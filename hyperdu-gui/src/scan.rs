@@ -15,7 +15,10 @@ type Orders = [Arc<[u32]>; 4];
 type Node = (u32, PathBuf, Stat, bool);
 pub enum Update {
     Nodes(Vec<Node>),
-    Parent(PathBuf, Orders),
+    Indexed {
+        nodes: Vec<Node>,
+        parents: Vec<(PathBuf, Orders)>,
+    },
     Direct(Stat),
     Resolved(PathBuf),
     Reset,
@@ -24,6 +27,7 @@ impl Update {
     pub fn work(&self) -> usize {
         match self {
             Self::Nodes(nodes) => nodes.len(),
+            Self::Indexed { nodes, parents } => nodes.len() + parents.len(),
             _ => 1,
         }
     }
@@ -220,57 +224,7 @@ pub fn start(
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 core::scan_directory_mode(&root, &opt, params.mode, |event| {
-                    let (prepared, resolved) = match event {
-                        ScanEvent::RootListed {
-                            directories,
-                            direct_files,
-                            ..
-                        } => {
-                            model.direct_files = direct_files;
-                            (model.expect(directories), None)
-                        }
-                        ScanEvent::ChildCompleted { root, map } => {
-                            (model.absorb(&root, map), Some(root))
-                        }
-                        ScanEvent::BatchCompleted { map } => {
-                            let prepared = model.replace_batch(map);
-                            if !send(Msg::Update(Update::Reset)) {
-                                return;
-                            }
-                            (prepared, None)
-                        }
-                        event => {
-                            send(Msg::Core(event));
-                            return;
-                        }
-                    };
-                    if !send(Msg::Update(Update::Direct(model.direct_files))) {
-                        return;
-                    }
-                    let mut nodes = prepared.nodes.into_iter();
-                    loop {
-                        if worker_cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let chunk: Vec<_> = nodes.by_ref().take(CHUNK_NODES).collect();
-                        if chunk.is_empty() {
-                            break;
-                        }
-                        if !send(Msg::Update(Update::Nodes(chunk))) {
-                            return;
-                        }
-                    }
-                    // FIFO guarantees all referenced IDs exist before publication.
-                    for (parent, orders) in prepared.parents {
-                        if worker_cancel.load(Ordering::Relaxed)
-                            || !send(Msg::Update(Update::Parent(parent, orders)))
-                        {
-                            return;
-                        }
-                    }
-                    if let Some(root) = resolved {
-                        send(Msg::Update(Update::Resolved(root)));
-                    }
+                    model.publish(event, send);
                 })
             }));
             match result {
@@ -323,6 +277,79 @@ impl Model {
         Self {
             root,
             ..Self::default()
+        }
+    }
+    fn publish(&mut self, event: ScanEvent, mut send: impl FnMut(Msg) -> bool) {
+        let (prepared, resolved) = match event {
+            ScanEvent::RootListed {
+                directories,
+                direct_files,
+                ..
+            } => {
+                self.direct_files = direct_files;
+                if !send(Msg::Update(Update::Direct(direct_files))) {
+                    return;
+                }
+                (self.expect(directories), None)
+            }
+            ScanEvent::ChildCompleted { root, map } => {
+                // A normal child row clears its own pending marker. A skipped
+                // or unreadable child may have no row, so resolve it explicitly.
+                let missing = !map.contains_key(&root);
+                (self.absorb(&root, map), missing.then_some(root))
+            }
+            ScanEvent::BatchCompleted { map } => {
+                let prepared = self.replace_batch(map);
+                if !send(Msg::Update(Update::Reset))
+                    || !send(Msg::Update(Update::Direct(self.direct_files)))
+                {
+                    return;
+                }
+                (prepared, None)
+            }
+            other => {
+                send(Msg::Core(other));
+                return;
+            }
+        };
+        // The common case is a small child. Move its two buffers directly
+        // into one message without a second allocation or repaint.
+        let Prepared { nodes, parents } = prepared;
+        let work = nodes.len() + parents.len();
+        if work <= CHUNK_NODES {
+            if work > 0
+                && (self.cancelled() || !send(Msg::Update(Update::Indexed { nodes, parents })))
+            {
+                return;
+            }
+        } else {
+            let mut nodes = nodes.into_iter();
+            let mut parents = parents.into_iter();
+            while nodes.len() != 0 || parents.len() != 0 {
+                if self.cancelled() {
+                    return;
+                }
+                let chunk: Vec<_> = nodes.by_ref().take(CHUNK_NODES).collect();
+                let room = CHUNK_NODES - chunk.len();
+                // Only the final node chunk may share space with parent
+                // orders. Every referenced ID must exist before publication.
+                let update = if room == 0 || parents.len() == 0 {
+                    Update::Nodes(chunk)
+                } else {
+                    Update::Indexed {
+                        nodes: chunk,
+                        parents: parents.by_ref().take(room).collect(),
+                    }
+                };
+                if !send(Msg::Update(update)) {
+                    return;
+                }
+            }
+        }
+        if let Some(root) = resolved {
+            if !self.cancelled() {
+                send(Msg::Update(Update::Resolved(root)));
+            }
         }
     }
     fn expect(&mut self, dirs: Vec<PathBuf>) -> Prepared {
@@ -500,8 +527,11 @@ impl Model {
                     self.set_node(index, path, stat, pending);
                 }
             }
-            Update::Parent(parent, orders) => {
-                self.children.insert(parent, orders);
+            Update::Indexed { nodes, parents } => {
+                for (index, path, stat, pending) in nodes {
+                    self.set_node(index, path, stat, pending);
+                }
+                self.children.extend(parents);
             }
             Update::Direct(stat) => self.direct_files = stat,
             Update::Resolved(path) => {
@@ -689,10 +719,10 @@ mod tests {
     #[test]
     fn completed_children_match_full_sort_and_share_unchanged_orders() {
         fn publish(ui: &mut Model, prepared: Prepared) {
-            ui.apply(Update::Nodes(prepared.nodes));
-            for (parent, orders) in prepared.parents {
-                ui.apply(Update::Parent(parent, orders));
-            }
+            ui.apply(Update::Indexed {
+                nodes: prepared.nodes,
+                parents: prepared.parents,
+            });
         }
         let root = PathBuf::from("root");
         let mut worker = Model::new(root.clone());
@@ -753,6 +783,120 @@ mod tests {
         assert_eq!(ui.pending_count(), 0);
         assert_eq!(ui.entry_count(), 5);
         assert_eq!(ui.direct_files_of(&root.join("c")).physical, 5);
+    }
+
+    #[test]
+    fn bounded_messages_publish_all_node_ids_before_their_parent_orders() {
+        let root = PathBuf::from("root");
+        let mut worker = Model::new(root.clone());
+        let mut ui = Model::new(root.clone());
+        let mut map = StatMap::default();
+        // Exceed both one node chunk and one parent chunk.
+        let n = 2 * CHUNK_NODES + 7;
+        for i in 0..n {
+            let path = root.join(format!("dir{i}"));
+            map.insert(path.join("leaf"), Stat::default());
+            map.insert(path, Stat::default());
+        }
+        let mut costs = Vec::new();
+        worker.publish(ScanEvent::BatchCompleted { map }, |message| {
+            let Msg::Update(update) = message else {
+                panic!("expected a display update")
+            };
+            costs.push(update.work());
+            ui.apply(update);
+            assert!(ui
+                .children
+                .values()
+                .flatten()
+                .all(|order| { order.iter().all(|&id| (id as usize) < ui.entry_count()) }));
+            true
+        });
+        let rows = 2 * n + n + 1; // nodes, nested parent orders and the root order
+        assert_eq!(costs.len(), 2 + rows.div_ceil(CHUNK_NODES)); // reset and direct files
+        assert_eq!(costs.iter().sum::<usize>(), 2 + rows);
+        assert!(costs.iter().all(|&n| (1..=CHUNK_NODES).contains(&n)));
+        assert_eq!(ui.children, worker.children);
+        assert_eq!(ui.entry_count(), 2 * n);
+    }
+
+    #[test]
+    fn one_message_resolves_a_small_child_or_an_unreadable_placeholder() {
+        let root = PathBuf::from("root");
+        let mut worker = Model::new(root.clone());
+        let mut ui = Model::new(root.clone());
+        let direct = Stat {
+            files: 3,
+            ..Stat::default()
+        };
+        let child = root.join("child");
+        let skipped = root.join("skipped");
+        let mut publish = |worker: &mut Model, event| {
+            let mut costs = Vec::new();
+            worker.publish(event, |message| {
+                let Msg::Update(update) = message else {
+                    panic!("expected a display update")
+                };
+                costs.push(update.work());
+                ui.apply(update);
+                true
+            });
+            costs
+        };
+        let listed = ScanEvent::RootListed {
+            root: root.clone(),
+            directories: vec![child.clone(), skipped.clone()],
+            direct_files: direct,
+        };
+        assert_eq!(publish(&mut worker, listed), [1, 3]);
+        let mut map = StatMap::default();
+        map.insert(
+            child.clone(),
+            Stat {
+                files: 5,
+                ..Stat::default()
+            },
+        );
+        assert_eq!(
+            publish(&mut worker, ScanEvent::ChildCompleted { root: child, map }),
+            [2]
+        );
+        let missed = ScanEvent::ChildCompleted {
+            root: skipped,
+            map: StatMap::default(),
+        };
+        assert_eq!(publish(&mut worker, missed), [1]);
+        assert_eq!(ui.pending_count(), 0);
+        assert_eq!(ui.total_of(&root).files, 8);
+        assert_eq!(ui.children, worker.children);
+    }
+
+    #[test]
+    fn cancellation_or_disconnect_stops_publication_between_chunks() {
+        for disconnect in [false, true] {
+            let root = PathBuf::from("root");
+            let mut worker = Model::new(root.clone());
+            let cancel = Arc::new(AtomicBool::new(false));
+            worker.cancel = Some(cancel.clone());
+            let dirs = (0..(CHUNK_NODES + 2))
+                .map(|i| root.join(i.to_string()))
+                .collect();
+            let listed = ScanEvent::RootListed {
+                root,
+                directories: dirs,
+                direct_files: Stat::default(),
+            };
+            let mut sends = 0;
+            worker.publish(listed, |message| {
+                sends += 1;
+                if matches!(message, Msg::Update(Update::Nodes(_))) {
+                    cancel.store(!disconnect, Ordering::Relaxed);
+                    return !disconnect;
+                }
+                true
+            });
+            assert_eq!(sends, 2, "direct and the first node chunk");
+        }
     }
 
     #[test]
@@ -863,9 +1007,10 @@ mod tests {
         for node in prepared.nodes {
             ui.apply(Update::Nodes(vec![node]));
         }
-        for (parent, orders) in prepared.parents {
-            ui.apply(Update::Parent(parent, orders));
-        }
+        ui.apply(Update::Indexed {
+            nodes: vec![],
+            parents: prepared.parents,
+        });
         for (sort, names) in ["bca", "acb", "acb", "abc"].into_iter().enumerate() {
             let actual: String = ui
                 .children_sorted(&root, sort as u8)
@@ -888,9 +1033,10 @@ mod tests {
         for node in other.nodes {
             ui.apply(Update::Nodes(vec![node]));
         }
-        for (parent, orders) in other.parents {
-            ui.apply(Update::Parent(parent, orders));
-        }
+        ui.apply(Update::Indexed {
+            nodes: vec![],
+            parents: other.parents,
+        });
         assert!(
             Arc::ptr_eq(&unchanged, &ui.children[&root][0]),
             "unrelated parent order remains shared"
