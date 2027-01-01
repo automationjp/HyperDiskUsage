@@ -184,24 +184,51 @@ impl Index {
     /// events. The numbers are kept -- a stale total is more useful than none,
     /// as long as the caller is told which it is.
     pub fn mark_stale(&mut self, key: DirKey) {
-        let mut children: HashMap<DirKey, Vec<DirKey>> = HashMap::default();
-        for (&child, &parent) in &self.parents {
-            children.entry(parent).or_default().push(child);
-        }
-        let mut seen = ahash::AHashSet::new();
-        let mut stack = vec![key];
-        while let Some(k) = stack.pop() {
-            if !seen.insert(k) {
-                continue;
-            }
-            if let Some(e) = self.entries.get_mut(&k) {
-                e.state = Freshness::Stale;
-            }
-            if let Some(next) = children.get(&k) {
-                stack.extend(next.iter().copied());
-            }
+        use std::collections::hash_map::Entry;
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.state = Freshness::Stale;
         }
         self.invalidate_ancestors(key);
+        // A leaf (or an unlinked, missing key) needs no scratch storage.
+        if !self.parents.values().any(|&parent| parent == key) {
+            return;
+        }
+
+        // A child's parent chain is unique. Cache whether it reaches key,
+        // borrowing only internal nodes instead of building lists of children.
+        // Freshness itself cannot answer this: an ancestor or unrelated branch
+        // can already be stale.
+        let mut in_subtree = HashMap::default();
+        in_subtree.insert(&key, true);
+        let mut path = Vec::new();
+        for (child, parent) in &self.parents {
+            path.clear();
+            let mut cursor = parent;
+            let reaches_key = loop {
+                match in_subtree.entry(cursor) {
+                    Entry::Occupied(entry) => break *entry.get(),
+                    Entry::Vacant(entry) => {
+                        // Revisiting this node before finding key means a
+                        // disjoint cycle. Leave the whole path false then.
+                        entry.insert(false);
+                        path.push(cursor);
+                        let Some(next) = self.parents.get(cursor) else {
+                            break false;
+                        };
+                        cursor = next;
+                    }
+                }
+            };
+            if reaches_key {
+                for &ancestor in &path {
+                    in_subtree.insert(ancestor, true);
+                }
+                if let Some(entry) = self.entries.get_mut(child) {
+                    entry.state = Freshness::Stale;
+                }
+            }
+        }
     }
 
     /// Ancestors contain the invalidated total; siblings themselves do not.
@@ -675,12 +702,79 @@ mod tests {
         assert_eq!(state, Freshness::Stale, "as long as the caller is told");
     }
 
+    fn assert_mark_stale(mut ix: Index, key: DirKey, affected: &[DirKey]) {
+        let mut expected = ix.entries.clone();
+        for dir in affected {
+            expected.get_mut(dir).unwrap().state = Freshness::Stale;
+        }
+        let parents = ix.parents.clone();
+        let generation = ix.generation;
+        for _ in 0..2 {
+            ix.mark_stale(key);
+            assert_eq!(ix.entries, expected);
+            assert_eq!(ix.parents, parents);
+            assert_eq!(ix.generation, generation);
+        }
+    }
+
     #[test]
-    fn marking_stale_on_a_cycle_does_not_hang() {
+    fn marking_a_leaf_keeps_siblings_and_preserves_totals() {
         let mut ix = Index::new();
-        ix.link(A, B);
+        for key in [ROOT, A, B, C] {
+            ix.set_own(key, key.1, 1);
+        }
+        ix.link(A, ROOT);
         ix.link(B, A);
-        ix.mark_stale(A);
+        ix.link(C, A);
+        assert_mark_stale(ix, B, &[B, A, ROOT]);
+    }
+
+    #[test]
+    fn missing_keys_are_not_inserted_but_their_children_are_reached() {
+        let mut ix = wide_index(2);
+        let missing = (2, 1);
+        ix.set_own(B, 100, 1);
+        ix.link(B, missing);
+        ix.remove(missing);
+        assert_eq!(ix.parent_of(B), Some(missing));
+        assert_mark_stale(ix, missing, &[B]);
+        assert_mark_stale(wide_index(2), A, &[]);
+    }
+
+    #[test]
+    fn cycles_with_branches_distinguish_ancestors_from_descendants() {
+        let branch = (2, 1);
+        let sibling = (2, 2);
+        let unrelated = (2, 3);
+        for (key, affected) in [
+            (A, &[ROOT, A, B, C, branch, sibling][..]),
+            (C, &[ROOT, A, B, C, branch][..]),
+        ] {
+            let mut ix = Index::new();
+            for dir in [ROOT, A, B, C, branch, sibling, unrelated] {
+                ix.set_own(dir, 0, 0);
+            }
+            ix.link(ROOT, A);
+            ix.link(A, B);
+            ix.link(B, ROOT);
+            ix.link(C, B);
+            ix.link(branch, C);
+            ix.link(sibling, A);
+            ix.link(unrelated, unrelated);
+            assert_mark_stale(ix, key, affected);
+        }
+    }
+
+    #[test]
+    fn marking_a_self_parent_reaches_its_descendants_only() {
+        let mut ix = Index::new();
+        for dir in [ROOT, A, B, C] {
+            ix.set_own(dir, 0, 0);
+        }
+        ix.link(A, A);
+        ix.link(B, A);
+        ix.link(C, B);
+        assert_mark_stale(ix, A, &[A, B, C]);
     }
 
     #[test]
