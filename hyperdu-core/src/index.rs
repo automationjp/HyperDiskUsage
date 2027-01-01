@@ -364,6 +364,10 @@ impl Index {
     /// would be read as "these directories are smaller than they are", which is
     /// worse than having no index at all.
     ///
+    /// Returns [`std::io::ErrorKind::InvalidData`] without replacing the file
+    /// if a stored directory still points to a removed parent. Reparent or
+    /// remove the remaining children before saving.
+    ///
     /// Where the file belongs is a product decision the design document leaves
     /// open, so the caller supplies the path.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -395,8 +399,18 @@ impl Index {
                 buf.extend_from_slice(&e.subtree_bytes.to_le_bytes());
                 buf.extend_from_slice(&e.subtree_files.to_le_bytes());
                 buf.extend_from_slice(&e.generation.to_le_bytes());
-                // Parent is stored alongside so the tree shape survives a reload.
-                let (pdev, pino) = self.parents.get(key).copied().unwrap_or((0, 0));
+                // Check only links that reach disk. A child can be linked
+                // before its first measurement and have no row to serialize.
+                let (pdev, pino) = match self.parents.get(key) {
+                    Some(parent) if !self.entries.contains_key(parent) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "cannot save hyperdu index with a missing parent",
+                        ));
+                    }
+                    Some(&parent) => parent,
+                    None => (0, 0),
+                };
                 buf.push(e.state.to_byte());
                 buf.extend_from_slice(&[0u8; 7]); // padding
                 buf.extend_from_slice(&pdev.to_le_bytes());
@@ -975,6 +989,44 @@ mod tests {
                 assert_eq!(loaded.get(key), Some(&expected));
             }
         }
+    }
+
+    #[test]
+    fn removing_a_parent_cannot_replace_a_readable_snapshot_with_an_orphan() {
+        let (dir, path) = temp_index_path();
+        let mut ix = tree();
+        ix.set_own(B, 7, 1);
+        ix.save(&path).unwrap();
+        let previous = std::fs::read(&path).unwrap();
+
+        ix.remove(A);
+        let err = ix.save(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let back = Index::load(&path).unwrap();
+        assert_eq!(back.parent_of(B), Some(A));
+        assert_eq!(back.get(ROOT).unwrap().subtree_bytes, 7);
+
+        ix.remove(B);
+        ix.save(&path).unwrap();
+        assert_eq!(
+            Index::load(&path).unwrap().get(ROOT).unwrap().subtree_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn unmeasured_children_do_not_require_parent_records_on_disk() {
+        let (_dir, path) = temp_index_path();
+        let mut ix = tree();
+        ix.remove(A);
+        assert_eq!(ix.parent_of(B), Some(A));
+        assert!(ix.get(B).is_none());
+        ix.save(&path).unwrap();
+        let back = Index::load(&path).unwrap();
+        assert_eq!(back.len(), 1);
+        assert!(back.get(ROOT).is_some());
     }
 
     #[test]
