@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Exercise the required artifact policy read from the actual release workflow.
+# Exercise the required artifact policy. The list came from release.yml, which
+# was removed together with the other GitHub Actions workflows.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 tmp_base=$(cd -- "${TMPDIR:-/tmp}" && pwd)
@@ -8,17 +9,23 @@ case "$fixture" in "$tmp_base"/hyperdu-artifact-test.*) ;; *) exit 1 ;; esac
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture/scripts/package" "$fixture/dist"
 cp "$root/scripts/package/report_artifacts.sh" "$fixture/scripts/package/"
-required=()
-while IFS= read -r glob; do
-    required+=(--required "$glob")
-done < <(sed -n "s/^[[:space:]]*--required '\([^']*\)'.*/\1/p" "$root/.github/workflows/release.yml")
-[[ ${#required[@]} -gt 0 ]] || { echo 'No required artifact policy found' >&2; exit 1; }
+required=(
+    --required 'hyperdu-linux-x86_64-generic.zip'
+    --required 'hyperdu-gui-linux-x86_64-generic.zip'
+    --required 'hyperdu_*.deb'
+    --required 'hyperdu-gui_*.deb'
+    --required 'hyperdu-windows-x86_64-generic.zip'
+    --required 'hyperdu-gui-windows-x86_64-generic.zip'
+    --required 'hyperdu-windows-x86_64-generic.exe'
+    --required 'hyperdu-gui-windows-x86_64-generic.exe'
+    --required 'hyperdu-windows-x86_64-generic.msi'
+    --required 'hyperdu-gui-windows-x86_64-generic.msi'
+)
 cli_deb=hyperdu_0.5.0-beta.2_amd64.deb
 gui_deb=hyperdu-gui_0.5.0-beta.2_amd64.deb
 cli_msi=hyperdu-windows-x86_64-generic.msi
 gui_msi=hyperdu-gui-windows-x86_64-generic.msi
-# The windows job's --required globs are read from the same workflow file, so
-# the fixture has to satisfy them too. Both MSIs are checked below the same way
+# Both MSIs are checked below the same way
 # the DEBs are: v0.5.0-beta.2 shipped without either and the job stayed green.
 touch "$fixture/dist/hyperdu-linux-x86_64-generic.zip" \
       "$fixture/dist/hyperdu-gui-linux-x86_64-generic.zip" \

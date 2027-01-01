@@ -30,11 +30,11 @@ log = "0.4"
 hyperdu-core = { workspace = true }
 color-eyre = { version = "0.6", optional = true }
 profiling = { version = "1", optional = true }
-chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+jiff = { version = "1", default-features = false, features = ["std"], optional = true }
 dashmap = "5.5"
 ctrlc = "3"
 libc = { version = "0.2", optional = true }
-rmcp = { version = "3.2", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.17.1", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -55,13 +55,13 @@ libc = { version = "0.2" }
 [dev-dependencies]
 tempfile = "3.10"
 # Use the official SDK client against the real stdio binary in integration tests.
-rmcp = { version = "3.2", features = ["client"] }
+rmcp = { version = "3.17.1", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["process"] }
 
 
 [features]
 default = ["time-format"]
-time-format = ["dep:chrono"]
+time-format = ["dep:jiff"]
 debug-eyre = ["dep:color-eyre"]
 prof-tracy = ["dep:profiling", "hyperdu-core/prof-tracy"]
 prof-puffin = ["dep:profiling", "hyperdu-core/prof-puffin"]

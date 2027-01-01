@@ -35,6 +35,12 @@ authors = ["automationjp"]
 # it. Publish hyperdu-core first, then the two binaries that depend on it.
 hyperdu-core = { path = "hyperdu-core", version = "0.5.0-beta.7" }
 
+# Dependencies build without debug info in dev and test builds; workspace
+# crates keep it. Less debug info to emit and link makes rebuilds faster and
+# the target directory smaller.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"
