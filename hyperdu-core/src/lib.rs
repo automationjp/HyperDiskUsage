@@ -1265,6 +1265,32 @@ pub fn scan_directory_with(
     scan_direct_entries(root.as_ref(), opt, scanner).map(rollup::rollup_child_to_parent)
 }
 
+/// Return just the root row that [`scan_directory`] would report.
+///
+/// A missing row (for example after cancellation) is distinct from an empty
+/// directory. The walk, link deduplication, progress and error reporting are
+/// unchanged. Summing the native scanner's direct charges avoids resolving
+/// and retaining every intermediate parent total.
+pub fn scan_directory_total(root: impl AsRef<Path>, opt: &Options) -> Result<Option<Stat>> {
+    let root = root.as_ref();
+    // Preserve the MFT fallback and the synchronous one-worker path.
+    if opt.use_mft || effective_threads(opt) == 1 {
+        return scan_directory(root, opt).map(|map| map.get(root).copied());
+    }
+    if opt.cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let direct = scan_direct_entries(root, opt, Arc::new(crate::scanner::platform_scanner()))?;
+    if !direct.contains_key(root) {
+        return Ok(None);
+    }
+    let mut total = Stat::default();
+    for row in direct.values() {
+        total.add(row);
+    }
+    Ok(Some(total))
+}
+
 /// Keep the workers' direct charges for consumers which already aggregate
 /// by directory identity. Public scan results always include descendants.
 fn scan_direct_entries(

@@ -1283,12 +1283,22 @@ fn main() -> Result<()> {
         let mut scanned_files = 0u64;
         for root in &roots {
             let t0 = std::time::Instant::now();
-            match hyperdu_core::scan_directory(root, &opt) {
-                Ok(map) => {
-                    // A nested operand can itself be hidden by the first operand's depth.
-                    // Progress still counts every file from its unfiltered root entry.
-                    let root_files = map.get(root).map_or(0, |s| s.files);
-                    let entries = compat_rows(map.into_iter(), &roots, max_depth);
+            let scan = if max_depth == Some(0) && roots.len() == 1 {
+                hyperdu_core::scan_directory_total(root, &opt).map(|total| {
+                    let files = total.map_or(0, |s| s.files);
+                    let rows = total.into_iter().map(|stat| (root.clone(), stat));
+                    (files, compat_rows(rows, &roots, max_depth))
+                })
+            } else {
+                hyperdu_core::scan_directory(root, &opt).map(|map| {
+                    // Nested operands can be hidden by the first operand's depth.
+                    // Progress still counts every file from the unfiltered root.
+                    let files = map.get(root).map_or(0, |s| s.files);
+                    (files, compat_rows(map.into_iter(), &roots, max_depth))
+                })
+            };
+            match scan {
+                Ok((root_files, entries)) => {
                     let print = || {
                         for (p, s) in entries {
                             print_row(&p, &s);
