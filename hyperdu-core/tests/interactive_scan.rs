@@ -391,3 +391,34 @@ fn panicking_error_reporter_stops_peers_and_rejects_the_incomplete_child() {
         std::fs::create_dir(&child).unwrap();
     }
 }
+
+#[test]
+fn many_small_children_around_a_large_phase_keep_each_reply_in_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for i in 0..65 {
+        let dir = root.join(format!("child-{i:02}"));
+        std::fs::create_dir(&dir).unwrap();
+        if i == 32 {
+            for j in 0..64 {
+                let sub = dir.join(format!("branch-{j}"));
+                std::fs::create_dir(&sub).unwrap();
+                std::fs::write(sub.join("data"), [j as u8; 7]).unwrap();
+            }
+        } else if i % 2 == 0 {
+            std::fs::write(dir.join("small"), vec![0; i + 1]).unwrap();
+        }
+    }
+    for threads in [1, 4] {
+        let opt = Options {
+            threads,
+            ..Options::default()
+        };
+        let batch = scan_directory(root, &opt).unwrap();
+        let (interactive, events) = collect(root, &opt).unwrap();
+        assert_eq!(normalized(&interactive), normalized(&batch));
+        assert_eq!(events.len(), 67);
+        assert_eq!(&events[1..66], &["child"; 65]);
+        assert_eq!(events[66], "finished");
+    }
+}
