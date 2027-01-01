@@ -1365,8 +1365,48 @@ fn compat_rows<P: AsRef<Path>, S>(
         let path = p.as_ref();
         !path.as_os_str().is_empty() && within_display_depth(path, roots, max_depth)
     }));
+    #[cfg(unix)]
+    {
+        let offset = shared_separator(visible.iter().map(|(p, _)| p.as_ref()));
+        if offset != 0 {
+            visible.sort_unstable_by(|a, b| {
+                post_order_cmp(
+                    sort_suffix(a.0.as_ref(), offset),
+                    sort_suffix(b.0.as_ref(), offset),
+                )
+            });
+            return visible;
+        }
+    }
     visible.sort_unstable_by(|a, b| post_order_cmp(a.0.as_ref(), b.0.as_ref()));
     visible
+}
+
+/// Skip the shared part of a Unix path once per listing instead of
+/// decoding the same components on every comparison. Keep the last
+/// common slash so `.` inside the path never becomes a leading `.`.
+#[cfg(unix)]
+fn shared_separator<'a>(mut paths: impl Iterator<Item = &'a Path>) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut prefix = paths.next().map_or(&[][..], |p| p.as_os_str().as_bytes());
+    for path in paths {
+        let bytes = path.as_os_str().as_bytes();
+        if !bytes.starts_with(prefix) {
+            let len = bytes.iter().zip(prefix).take_while(|(a, b)| a == b).count();
+            prefix = &prefix[..len];
+            if prefix.len() < 2 {
+                return 0;
+            }
+        }
+    }
+    prefix.iter().rposition(|&b| b == b'/').unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn sort_suffix(path: &Path, offset: usize) -> &Path {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    Path::new(OsStr::from_bytes(&path.as_os_str().as_bytes()[offset..]))
 }
 
 /// Whether `--max-depth` lets this row be printed.
@@ -1667,6 +1707,33 @@ mod display_depth_tests {
             owned.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_prefix_preserves_component_order_and_non_utf8_paths() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let mut paths = vec![
+            Path::new("/work/tree/a.txt"),
+            Path::new("/work/tree/a/b"),
+            Path::new("/work/tree/a!"),
+            Path::new("/work/tree/a"),
+            Path::new("/work/tree"),
+            Path::new("/work/./tree/z/../leaf"),
+            Path::new(OsStr::from_bytes(b"/work/tree/\xff")),
+        ];
+        assert_eq!(shared_separator(paths.iter().copied()), "/work".len());
+        for extra in ["/work/tree//x", "/elsewhere", "relative"] {
+            paths.push(Path::new(extra));
+            let mut expected = paths.clone();
+            expected.sort_unstable_by(|a, b| post_order_cmp(a, b));
+            let rows = compat_rows(paths.iter().map(|&p| (p, ())), &[], None);
+            assert_eq!(
+                rows.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     /// Absence of the flag, not a value, is how du spells unlimited.
