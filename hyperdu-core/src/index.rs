@@ -442,7 +442,13 @@ impl Index {
         Ok(ix)
     }
 
-    fn validate_loaded(&self) -> std::io::Result<()> {
+    fn validate_loaded(&mut self) -> std::io::Result<()> {
+        self.resolve_totals::<false>()
+    }
+
+    // A snapshot starts with direct charges in both fields. On load the
+    // saved totals must instead be verified, never silently recomputed.
+    fn resolve_totals<const POPULATE: bool>(&mut self) -> std::io::Result<()> {
         let bad =
             || std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent index tree");
         // Only internal nodes need scratch space. A completed child can walk
@@ -473,7 +479,7 @@ impl Index {
             let mut bytes = entry.own_bytes;
             let mut files = entry.own_files;
             loop {
-                if (bytes, files) != (entry.subtree_bytes, entry.subtree_files) {
+                if !POPULATE && (bytes, files) != (entry.subtree_bytes, entry.subtree_files) {
                     return Err(bad());
                 }
                 visited += 1;
@@ -491,12 +497,23 @@ impl Index {
                 entry = self.entries.get(&key).ok_or_else(bad)?;
                 bytes = p.bytes.checked_add(entry.own_bytes).ok_or_else(bad)?;
                 files = p.files.checked_add(entry.own_files).ok_or_else(bad)?;
+                if POPULATE {
+                    p.bytes = bytes;
+                    p.files = files;
+                }
             }
         }
         // A cycle, including a zero-byte cycle with valid local totals,
         // cannot finish all its children.
         if visited != self.entries.len() {
             return Err(bad());
+        }
+        if POPULATE {
+            for (key, node) in pending {
+                let entry = self.entries.get_mut(&key).ok_or_else(bad)?;
+                entry.subtree_bytes = node.bytes;
+                entry.subtree_files = node.files;
+            }
         }
         Ok(())
     }
