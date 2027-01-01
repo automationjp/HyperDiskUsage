@@ -119,9 +119,10 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     #[cfg(not(target_env = "musl"))]
     let mut pending = batch::Pending::new();
     #[cfg(not(target_env = "musl"))]
-    let share = opt.threads > 1;
+    let share = opt.threads > 1 && opt.io_profile != crate::IoProfile::Gentle;
+    #[cfg(not(target_env = "musl"))]
     let approx_files = !opt.compute_physical && opt.approximate_sizes && opt.min_file_size == 0;
-    loop {
+    'read: while !opt.cancel.load(Ordering::Relaxed) {
         #[cfg(any(feature = "prof-tracy", feature = "prof-puffin"))]
         profiling::scope!("getdents64_loop");
         let nread = unsafe {
@@ -141,6 +142,11 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
         }
         let mut bpos: isize = 0;
         while bpos < nread {
+            // Large buffers can contain thousands of entries. Also check within
+            // each read, including when filters skip the entire buffer.
+            if opt.cancel.load(Ordering::Relaxed) {
+                break 'read;
+            }
             let ptr = unsafe { buf.as_ptr().offset(bpos) };
             // Prefetch next dirent to L1 (optional)
             #[cfg(all(target_arch = "x86_64", feature = "simd-prefetch"))]
@@ -450,7 +456,9 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
                 #[cfg(not(target_env = "musl"))]
                 pending.flush(ctx, dctx, fd, stat_cur);
                 counted.flush(ctx, opt, dir);
-                ctx.enqueue_resume(dir.to_path_buf(), depth, d_off);
+                if !opt.cancel.load(Ordering::Relaxed) {
+                    ctx.enqueue_resume(dir.to_path_buf(), depth, d_off);
+                }
                 unsafe { libc::close(fd) };
                 return;
             }
