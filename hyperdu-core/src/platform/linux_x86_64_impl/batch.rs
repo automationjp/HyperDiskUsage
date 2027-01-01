@@ -226,9 +226,10 @@ fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, os::fd::AsRawFd, sync::atomic::AtomicU64};
+
     use super::*;
     use crate::{scheduler::Scheduler, CompatMode, IoProfile, Options};
-    use std::{fs, os::fd::AsRawFd, sync::atomic::AtomicU64};
 
     // Drive the producer without consumers so a regression that silently
     // disables batching cannot pass merely because the totals still match.
