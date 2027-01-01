@@ -1156,13 +1156,7 @@ fn main() -> Result<()> {
             let auto_cjson = args.verbose.then(|| PathBuf::from("class-report.json"));
             let auto_ccsv = args.verbose.then(|| PathBuf::from("class-report.csv"));
             if let Some(p) = args.class_report.as_ref().or(auto_cjson.as_ref()) {
-                let mut file = File::create(p)?;
-                let json = serde_json::to_string_pretty(&serde_json::json!({
-                    "by_category": class_stats.by_category,
-                    "by_extension": class_stats.by_extension,
-                    "top_consumers": class_stats.top_consumers.iter().rev().take(200).map(|(sz, v)| serde_json::json!({"size": sz, "paths": v})).collect::<Vec<_>>()
-                }))?;
-                file.write_all(json.as_bytes())?;
+                hyperdu_core::report::save_classification_json(p, &class_stats)?;
                 outln!("wrote class-report: {}", p.display());
             }
             if let Some(p) = args.class_report_csv.as_ref().or(auto_ccsv.as_ref()) {
