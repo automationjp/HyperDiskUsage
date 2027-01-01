@@ -1583,6 +1583,24 @@ fn parse_block_size_with_si(s: &str, si: bool) -> Option<u64> {
     num.parse::<u64>().ok().map(|n| n.saturating_mul(mul))
 }
 
+/// Formats in UTC. Unknown `+` directives are printed as written, like strftime in glibc.
+#[cfg(feature = "time-format")]
+fn format_epoch(secs: i64, style: &str) -> String {
+    use jiff::{fmt::strtime, Timestamp};
+    let time = Timestamp::from_second(secs).unwrap_or(Timestamp::UNIX_EPOCH);
+    let pattern = match style {
+        "full-iso" => "%Y-%m-%d %H:%M:%S",
+        s if s.starts_with('+') => &s[1..],
+        _ => "%Y-%m-%d %H:%M",
+    };
+    let config = strtime::Config::new()
+        .custom(strtime::PosixCustom::new())
+        .lenient(true);
+    strtime::BrokenDownTime::from(time)
+        .to_string_with_config(&config, pattern)
+        .unwrap_or_else(|_| String::from("-"))
+}
+
 #[cfg(feature = "time-format")]
 fn format_time(p: &std::path::Path, when: TimeKindArg, style: &str) -> String {
     // Only called when user explicitly requested --time; keep it minimal
@@ -1595,19 +1613,7 @@ fn format_time(p: &std::path::Path, when: TimeKindArg, style: &str) -> String {
                 TimeKindArg::Atime => (md.atime(), md.atime_nsec()),
                 TimeKindArg::Ctime => (md.ctime(), md.ctime_nsec()),
             };
-            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-                .map(|d| d.naive_utc())
-                .unwrap_or_else(|| {
-                    chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0)
-                        .unwrap()
-                        .naive_utc()
-                });
-            return match style {
-                "full-iso" => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-                "long-iso" => dt.format("%Y-%m-%d %H:%M").to_string(),
-                s if s.starts_with('+') => dt.format(&s[1..]).to_string(),
-                _ => dt.format("%Y-%m-%d %H:%M").to_string(),
-            };
+            return format_epoch(secs, style);
         }
     }
     #[cfg(windows)]
@@ -1621,19 +1627,7 @@ fn format_time(p: &std::path::Path, when: TimeKindArg, style: &str) -> String {
             };
             // FILETIME epoch (1601) to Unix epoch (1970)
             let secs = ((t100 / 10_000_000) as i64) - 11644473600i64;
-            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-                .map(|d| d.naive_utc())
-                .unwrap_or_else(|| {
-                    chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0)
-                        .unwrap()
-                        .naive_utc()
-                });
-            return match style {
-                "full-iso" => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-                "long-iso" => dt.format("%Y-%m-%d %H:%M").to_string(),
-                s if s.starts_with('+') => dt.format(&s[1..]).to_string(),
-                _ => dt.format("%Y-%m-%d %H:%M").to_string(),
-            };
+            return format_epoch(secs, style);
         }
     }
     String::from("-")
@@ -1761,5 +1755,27 @@ mod max_depth_parsing_tests {
             Some(4_294_967_296),
             "a value du accepts must not be capped at u32"
         );
+    }
+}
+
+#[cfg(all(test, feature = "time-format"))]
+mod time_format_tests {
+    use super::format_epoch;
+
+    #[test]
+    fn styles_and_strftime_directives_are_rendered_in_utc() {
+        for (style, expected) in [
+            ("iso", "2024-02-29 08:05"),
+            ("long-iso", "2024-02-29 08:05"),
+            ("full-iso", "2024-02-29 08:05:09"),
+            ("+%Y/%m/%d %j", "2024/02/29 060"),
+            ("+%c", "Thu Feb 29 08:05:09 2024"),
+            ("+%x %r", "02/29/24 08:05:09 AM"),
+            ("+%s%%", "1709193909%"),
+            ("+%J", "%J"),
+        ] {
+            assert_eq!(format_epoch(1_709_193_909, style), expected, "{style}");
+        }
+        assert_eq!(format_epoch(-1, "full-iso"), "1969-12-31 23:59:59");
     }
 }
