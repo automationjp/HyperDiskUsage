@@ -6,7 +6,11 @@ use std::{
     collections::BTreeMap,
     ffi::CString,
     fs,
-    os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{symlink, FileTypeExt},
+        net::UnixListener,
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -127,7 +131,29 @@ fn strict_matches_gnu_du_without_correcting_file_or_directory_bytes() {
     symlink("nested", root.join("directory-link")).unwrap();
     let fifo = CString::new(nested.join("fifo").as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    let _socket = UnixListener::bind(nested.join("socket")).unwrap();
+    let socket = nested.join("socket");
+    let _listener = match UnixListener::bind(&socket) {
+        Ok(listener) => Some(listener),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Some build sandboxes forbid listeners. Both scanners only
+            // inspect the inode, so use an unbound socket of the same type.
+            let path = CString::new(socket.as_os_str().as_bytes()).unwrap();
+            // SAFETY: path is NUL-terminated and lives across the call.
+            let result = unsafe { libc::mknod(path.as_ptr(), libc::S_IFSOCK | 0o600, 0) };
+            assert_eq!(
+                result,
+                0,
+                "mknod failed: {}",
+                std::io::Error::last_os_error()
+            );
+            None
+        }
+        Err(err) => panic!("socket fixture: {err}"),
+    };
+    assert!(fs::symlink_metadata(&socket)
+        .unwrap()
+        .file_type()
+        .is_socket());
     for n in 0..100 {
         fs::write(nested.join(format!("file-{n:03}")), [n as u8; 23]).unwrap();
     }
