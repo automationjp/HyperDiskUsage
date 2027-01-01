@@ -254,7 +254,8 @@ impl<S: VolumeSource> MftReader<S> {
     /// Returns `None` for an out-of-range, unreadable or torn record. Required
     /// extension callers must invalidate completeness on failure.
     pub(crate) fn read_record(&mut self, number: u64) -> Option<Vec<u8>> {
-        let mut buf = self.raw_record(number, false)?;
+        let mut buf = vec![0; self.geometry.record_size as usize];
+        self.raw_record(number, false, &mut buf)?;
         if !apply_fixups(&mut buf, self.geometry.bytes_per_sector) {
             return None;
         }
@@ -264,20 +265,25 @@ impl<S: VolumeSource> MftReader<S> {
     /// Extract the entry for a record, or `None` when it holds nothing the scan
     /// cares about (deleted or unnamed). Unreadable records invalidate completeness.
     pub(crate) fn entry(&mut self, number: u64) -> Option<Entry> {
-        let Some(mut rec) = self.raw_record(number, true) else {
+        let mut rec = vec![0; self.geometry.record_size as usize];
+        self.entry_with_buffer(number, &mut rec)
+    }
+
+    fn entry_with_buffer(&mut self, number: u64, rec: &mut [u8]) -> Option<Entry> {
+        if self.raw_record(number, true, rec).is_none() {
             self.complete = false;
             return None;
-        };
+        }
         // Allocated MFT capacity can contain uninitialized slots. Only an
         // entirely zero slot is accepted without a valid FILE header/fixups.
         if rec.iter().all(|byte| *byte == 0) {
             return None;
         }
-        if !apply_fixups(&mut rec, self.geometry.bytes_per_sector) {
+        if !apply_fixups(rec, self.geometry.bytes_per_sector) {
             self.complete = false;
             return None;
         }
-        let Some(header) = parse_record_header(&rec) else {
+        let Some(header) = parse_record_header(rec) else {
             self.complete = false;
             return None;
         };
@@ -289,7 +295,7 @@ impl<S: VolumeSource> MftReader<S> {
         let mut names: Vec<FileName> = Vec::new();
         let mut source = SizeSource::default();
         let mut reparse_tag = None;
-        for attr in Attributes::new(&rec, &header) {
+        for attr in Attributes::new(rec, &header) {
             match attr.type_code {
                 attr_type::FILE_NAME if !attr.non_resident => {
                     let value =
@@ -359,7 +365,7 @@ impl<S: VolumeSource> MftReader<S> {
             self.complete = false;
             return None;
         }
-        let resolved = match self.data_streams(number, &rec, &header) {
+        let resolved = match self.data_streams(number, rec, &header) {
             Some(streams) => streams,
             None => {
                 self.complete = false;

@@ -136,6 +136,29 @@ mod batching {
         }
     }
 
+    #[test]
+    fn reused_record_survives_extension_reads_and_discards_partial_slots() {
+        let (base, ext) = data_extension_fixture(true);
+        let records = vec![
+            base,
+            ext,
+            vec![0; RECORD],
+            file_record(ROOT_RECORD, "after", 4096, 73, 1),
+        ];
+        let mut vol = volume(with_metadata_records(records, 5));
+        // The final record's first sector looks valid, but its tail is unreadable.
+        vol.0.truncate(vol.0.len() - SECTOR);
+        for limit in [0, SECTOR, 1024 * 1024] {
+            let mut reader = MftReader::open(MemVolume(vol.0.clone())).unwrap();
+            reader.window.limit = limit;
+            let entries = reader.entries();
+            assert!(!reader.is_complete());
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "extents");
+            assert_eq!(entries[0].sizes.allocated_size, 3 * CLUSTER as u64);
+        }
+    }
+
     struct PartialFailure(MemVolume);
     impl VolumeSource for PartialFailure {
         fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {

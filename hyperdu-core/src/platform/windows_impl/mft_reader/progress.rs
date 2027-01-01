@@ -32,8 +32,11 @@ impl<S: VolumeSource> MftReader<S> {
         if !self.complete {
             return Some(out);
         }
+        // Fixups need a private copy of each record. Reuse it for the walk,
+        // keeping extension reads independent while the base record is live.
+        let mut record = vec![0; self.geometry.record_size as usize];
         for number in FIRST_USER_RECORD..self.record_count() {
-            let entry = self.entry(number);
+            let entry = self.entry_with_buffer(number, &mut record);
             if !self.complete {
                 // Inactive slots and intentionally excluded records also yield
                 // None. Only a permanent failure invalidates the whole scan.
