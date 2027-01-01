@@ -93,7 +93,9 @@ pub(super) fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMa
             return Outcome::Done;
         }
     };
-    let mut st = DirState::new(dir, opt);
+    // CreateFileW has consumed the name. Keep its normalized buffer for child
+    // lookups instead of walking and encoding the same parent path again.
+    let mut st = DirState::with_open_path(dir, opt, wide);
     // Resolve the identity now, while the handle is open, but do not register it
     // yet: registration happens once the info class is known to work, so that a
     // fallback to the Win32 backend is not mistaken for a cycle.

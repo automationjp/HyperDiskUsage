@@ -120,7 +120,8 @@ impl ChildPathBuilder {
     /// `fallback` is the separator to use when the parent contains none of its
     /// own -- the platform separator for HyperDU's native output, `/` for the
     /// du-compatible modes.
-    pub fn new(dir: &Path, fallback: u16) -> Self {
+    /// The caller supplies the normalized, NUL-terminated open form of dir.
+    pub fn new(dir: &Path, fallback: u16, mut open: Vec<u16>) -> Self {
         let mut disp: Vec<u16> = dir.as_os_str().encode_wide().collect();
         // `C:` names the drive's current directory, and `Path::join` appends no
         // separator after a bare prefix. Inserting one here would silently
@@ -144,13 +145,14 @@ impl ChildPathBuilder {
                 .unwrap_or(fallback);
             disp.push(sep);
         }
-        let mut open = to_wide_for_open(dir);
+        debug_assert_eq!(open.last(), Some(&0));
         open.pop(); // NUL
         if !bare_prefix && open.last() != Some(&SEP) {
             open.push(SEP);
         }
         disp.reserve(64);
-        open.reserve(64);
+        // The NT backend usually has file IDs and allocation sizes already.
+        // Grow the open buffer only if a child actually needs a path lookup.
         Self {
             disp_len: disp.len(),
             open_len: open.len(),
@@ -169,6 +171,7 @@ impl ChildPathBuilder {
     /// NUL-terminated open form of the child; valid until the next call.
     pub fn wide_open(&mut self, name: &[u16]) -> &[u16] {
         self.open.truncate(self.open_len);
+        self.open.reserve(name.len() + 1);
         self.open.extend_from_slice(name);
         self.open.push(0);
         &self.open
@@ -227,7 +230,8 @@ mod tests {
     /// `C:/root/x == C:/root\x` is true and a comparison against
     /// `Path::join` can never observe which separator was appended.
     fn rendered(dir: &str, name: &str, fallback: u16) -> String {
-        let mut b = ChildPathBuilder::new(Path::new(dir), fallback);
+        let dir = Path::new(dir);
+        let mut b = ChildPathBuilder::new(dir, fallback, to_wide_for_open(dir));
         let name: Vec<u16> = name.encode_utf16().collect();
         b.path(&name).to_string_lossy().into_owned()
     }
@@ -239,7 +243,8 @@ mod tests {
         assert_eq!(rendered("C:", "child", SEP), "C:child");
         assert_eq!(rendered("C:", "child", SLASH), "C:child");
 
-        let mut b = ChildPathBuilder::new(Path::new("C:"), SEP);
+        let dir = Path::new("C:");
+        let mut b = ChildPathBuilder::new(dir, SEP, to_wide_for_open(dir));
         let name: Vec<u16> = "child".encode_utf16().collect();
         assert_eq!(b.wide_open(&name), &w("C:child")[..]);
     }
@@ -266,9 +271,27 @@ mod tests {
     #[test]
     fn the_open_form_is_always_backslashed() {
         for fallback in [SEP, SLASH] {
-            let mut b = ChildPathBuilder::new(Path::new("C:/root"), fallback);
+            let dir = Path::new("C:/root");
+            let mut b = ChildPathBuilder::new(dir, fallback, to_wide_for_open(dir));
             let name: Vec<u16> = "x".encode_utf16().collect();
             assert_eq!(b.wide_open(&name), &w(r"\\?\C:\root\x")[..]);
+        }
+    }
+
+    #[test]
+    fn reuses_the_open_buffer_and_keeps_display_spelling_independent() {
+        let dir = Path::new("C:/tmp/../資料");
+        let open = to_wide_for_open(dir);
+        let ptr = open.as_ptr();
+        let mut b = ChildPathBuilder::new(dir, SEP, open);
+        assert_eq!(b.open.as_ptr(), ptr);
+        for child in ["a-child-long-enough-to-grow-the-buffer", "短", "x"] {
+            let name: Vec<_> = child.encode_utf16().collect();
+            assert_eq!(b.wide_open(&name), w(&format!(r"\\?\C:\資料\{child}")));
+            assert_eq!(
+                b.path(&name).to_string_lossy(),
+                format!("C:/tmp/../資料/{child}")
+            );
         }
     }
 }
