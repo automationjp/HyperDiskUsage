@@ -304,6 +304,14 @@ pub struct Model {
     pub direct_files: Stat,
 }
 
+fn metric(sort: usize, stat: &Stat) -> u64 {
+    match sort {
+        1 => stat.logical,
+        2 => stat.files,
+        _ => stat.physical,
+    }
+}
+
 fn sibling_order(
     sort: usize,
     (pa, sa): (&Path, &Stat),
@@ -446,17 +454,9 @@ impl Model {
         }
         let mut parents = Vec::with_capacity(touched.len());
         for (parent, indices) in touched {
-            if self.cancelled() {
+            let Some(orders) = self.sibling_orders(indices) else {
                 break;
-            }
-            let orders: Orders = std::array::from_fn(|sort| {
-                if self.cancelled() {
-                    return Arc::from([]);
-                }
-                let mut sorted = indices.clone();
-                sorted.sort_unstable_by(|&a, &b| sibling_order(sort, self.entry(a), self.entry(b)));
-                Arc::from(sorted)
-            });
+            };
             if self.cancelled() {
                 break;
             }
@@ -464,6 +464,60 @@ impl Model {
             parents.push((parent, orders));
         }
         Prepared { nodes, parents }
+    }
+    // Sort names once. For placeholders, single children and many small
+    // directories this already satisfies every sort option. Keep sharing
+    // until a completed child actually moves and Arc::make_mut splits it.
+    fn sibling_orders(&self, mut indices: Vec<u32>) -> Option<Orders> {
+        if self.cancelled() {
+            return None;
+        }
+        indices.sort_unstable_by(|&a, &b| self.entry(a).0.cmp(self.entry(b).0));
+        let names: Arc<[u32]> = indices.into();
+        let mut orders: Orders = std::array::from_fn(|_| names.clone());
+        for sort in 0..3 {
+            if self.cancelled() {
+                return None;
+            }
+            // Ties are already in path order, so this check needs no path
+            // comparisons even for thousands of zero-sized placeholders.
+            if names.is_sorted_by(|&a, &b| {
+                metric(sort, self.entry(a).1) >= metric(sort, self.entry(b).1)
+            }) {
+                continue;
+            }
+            let compare = |&a: &u32, &b: &u32| sibling_order(sort, self.entry(a), self.entry(b));
+            // Physical and logical size can yield identical rankings. Check
+            // the full tie break before sharing a non-alphabetical order.
+            if let Some(previous) = orders[..sort].iter().find(|order| {
+                !Arc::ptr_eq(order, &names) && order.is_sorted_by(|a, b| !compare(a, b).is_gt())
+            }) {
+                orders[sort] = previous.clone();
+            } else {
+                // Numeric sorts need only an integer tie break: the position
+                // in the name order is exactly the original path comparison.
+                // Build keys for one metric at a time and retain only the
+                // final display IDs once the sort is complete.
+                let mut keys: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, &id)| {
+                        (
+                            std::cmp::Reverse(metric(sort, self.entry(id).1)),
+                            rank as u32,
+                            id,
+                        )
+                    })
+                    .collect();
+                keys.sort_unstable();
+                orders[sort] = keys
+                    .into_iter()
+                    .map(|(_, _, id)| id)
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+        }
+        Some(orders)
     }
     fn set_node(&mut self, index: u32, path: PathBuf, stat: Stat, pending: bool) {
         let old = if (index as usize) < self.entries.len() {
@@ -838,6 +892,86 @@ mod tests {
                 core::report::write_json(&mut json, &model.rows()).unwrap();
                 assert!(!json.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn placeholders_share_one_order_until_a_metric_moves() {
+        let root = PathBuf::from("root");
+        let mut model = Model::new(root.clone());
+        let paths: Vec<_> = (0..1024)
+            .rev()
+            .map(|i| root.join(format!("d{i:04}")))
+            .collect();
+        model.expect(paths);
+        let shared = model.children[&root][3].clone();
+        assert!(model.children[&root]
+            .iter()
+            .all(|order| Arc::ptr_eq(order, &shared)));
+        assert_eq!(model.entry(shared[0]).0, root.join("d0000"));
+
+        let child = root.join("d1023");
+        let mut map = StatMap::default();
+        map.insert(
+            child.clone(),
+            Stat {
+                logical: 10,
+                ..Stat::default()
+            },
+        );
+        model.absorb(&child, map);
+        let updated = &model.children[&root];
+        assert_eq!(model.entry(updated[1][0]).0, child);
+        assert!(!Arc::ptr_eq(&updated[1], &shared));
+        for sort in [0, 2, 3] {
+            assert!(Arc::ptr_eq(&updated[sort], &shared));
+        }
+        assert_eq!(model.entry(shared[0]).0, root.join("d0000"));
+    }
+
+    #[test]
+    fn equal_rankings_share_but_new_ties_still_use_name_order() {
+        let root = PathBuf::from("root");
+        let mut model = Model::new(root.clone());
+        model.insert_all(
+            [("c", 3, 5, 9), ("b", 2, 3, 9), ("a", 1, 1, 1)]
+                .into_iter()
+                .map(|(name, physical, logical, files)| {
+                    (
+                        root.join(name),
+                        Stat {
+                            physical,
+                            logical,
+                            files,
+                        },
+                    )
+                }),
+        );
+        let orders = &model.children[&root];
+        assert!(Arc::ptr_eq(&orders[0], &orders[1]));
+        // The file-count tie between b and c must be ordered by path.
+        assert_eq!(&*orders[0], &[0, 1, 2]);
+        assert_eq!(&*orders[2], &[1, 0, 2]);
+        assert_eq!(&*orders[3], &[2, 1, 0]);
+    }
+
+    #[test]
+    fn mixed_numeric_keys_match_the_original_path_comparator() {
+        let root = PathBuf::from("root");
+        let mut model = Model::new(root.clone());
+        model.insert_all((0..1024u64).map(|i| {
+            let path = root.join(format!("資料{:04}", (i * 313) % 1024));
+            let stat = Stat {
+                logical: (i * 7) % 61,
+                physical: (i * 23) % 19,
+                files: i % 3,
+            };
+            (path, stat)
+        }));
+        for (sort, ids) in model.children[&root].iter().enumerate() {
+            let mut expected: Vec<_> = (0..1024).collect();
+            expected.sort_unstable_by(|&a, &b| sibling_order(sort, model.entry(a), model.entry(b)));
+            assert_eq!(ids.as_ref(), expected);
         }
     }
 
