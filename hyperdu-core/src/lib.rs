@@ -1262,16 +1262,25 @@ pub fn scan_directory_with(
     opt: &Options,
     scanner: Arc<dyn FileSystemScanner>,
 ) -> Result<StatMap> {
+    scan_direct_entries(root.as_ref(), opt, scanner).map(rollup::rollup_child_to_parent)
+}
+
+/// Keep the workers' direct charges for consumers which already aggregate
+/// by directory identity. Public scan results always include descendants.
+fn scan_direct_entries(
+    root: &Path,
+    opt: &Options,
+    scanner: Arc<dyn FileSystemScanner>,
+) -> Result<StatMap> {
     #[cfg(any(feature = "prof-tracy", feature = "prof-puffin"))]
     profiling::scope!("scan_directory");
-    let root = root.as_ref().to_path_buf();
     if !root.exists() {
         return Err(anyhow!("root does not exist: {}", root.display()));
     }
 
     let threads = effective_threads(opt);
     let total_files = Arc::new(AtomicU64::new(0));
-    let (options, workers, sched) = prepare_scan(&root, opt, threads);
+    let (options, workers, sched) = prepare_scan(root, opt, threads);
 
     let mut handles = Vec::with_capacity(threads);
     for (i, local) in workers.into_iter().enumerate() {
@@ -1304,7 +1313,7 @@ pub fn scan_directory_with(
         merge_into(&mut merged, h.join().unwrap_or_default());
     }
 
-    Ok(rollup::rollup_child_to_parent(merged))
+    Ok(merged)
 }
 
 /// Experimental rayon-based internal scheduler. Uses a rayon thread-pool with `opt.threads`

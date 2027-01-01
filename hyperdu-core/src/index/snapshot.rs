@@ -29,7 +29,11 @@ impl Index {
         if options.cancel.load(Ordering::Relaxed) {
             bail!("snapshot cancelled");
         }
-        let totals = crate::scan_directory(&root, &options)?;
+        let direct = crate::scan_direct_entries(
+            &root,
+            &options,
+            Arc::new(crate::scanner::platform_scanner()),
+        )?;
         if options.cancel.load(Ordering::Relaxed) {
             bail!("snapshot cancelled");
         }
@@ -39,13 +43,12 @@ impl Index {
         if before != directory_key(&root)? {
             bail!("root identity changed during scan");
         }
-        let mut identities = HashMap::with_capacity(totals.len());
+        let mut identities = HashMap::with_capacity(direct.len());
         let mut index = Index::new();
-        index.entries.reserve(totals.len());
-        // Populate subtree totals directly, avoiding one O(depth) rollup per
-        // directory. Move the scan's paths into the temporary identity table
-        // so even a deep tree only needs one owned copy of each path.
-        for (path, stat) in totals {
+        index.entries.reserve(direct.len());
+        // Keep direct charges. Rolling up paths here and then subtracting
+        // every child from its parent would undo work on the same tree.
+        for (path, stat) in direct {
             if options.cancel.load(Ordering::Relaxed) {
                 bail!("snapshot cancelled");
             }
@@ -79,6 +82,9 @@ impl Index {
         // consumed, so its allocation need not overlap the parent table.
         index.parents.reserve(identities.len() - 1);
         for (path, &key) in &identities {
+            if options.cancel.load(Ordering::Relaxed) {
+                bail!("snapshot cancelled");
+            }
             if path == &root {
                 continue;
             }
@@ -86,24 +92,17 @@ impl Index {
                 .parent()
                 .and_then(|p| identities.get(p))
                 .context("missing snapshot parent")?;
-            let child = index.entries[&key];
-            let entry = index
-                .entries
-                .get_mut(parent)
-                .context("missing parent entry")?;
-            entry.own_bytes = entry
-                .own_bytes
-                .checked_sub(child.subtree_bytes)
-                .context("inconsistent byte totals")?;
-            entry.own_files = entry
-                .own_files
-                .checked_sub(child.subtree_files)
-                .context("inconsistent file totals")?;
             index.parents.insert(key, *parent);
         }
         drop(identities);
         index.generation = 1;
-        index.validate_loaded()?;
+        index.resolve_totals::<true>()?;
+        if options.cancel.load(Ordering::Relaxed) {
+            bail!("snapshot cancelled");
+        }
+        if before != directory_key(&root)? {
+            bail!("root identity changed while building snapshot");
+        }
         Ok((before, index))
     }
 }
@@ -122,6 +121,32 @@ pub(super) fn directory_key(path: &Path) -> Result<DirKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_snapshot_matches_full_scan_at_every_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        for i in 0..48 {
+            let child = root.join(format!("p{}/d{i}/leaf", i % 7));
+            fs::create_dir_all(child.join("empty")).unwrap();
+            fs::write(child.join("data"), vec![0u8; 257 * i]).unwrap();
+        }
+        let (_, snapshot) = Index::scan_snapshot(&root, Arc::new(AtomicBool::new(false))).unwrap();
+        let path = temp.path().join("snapshot");
+        snapshot.save(&path).unwrap();
+        let saved = Index::load(&path).unwrap();
+        let full = crate::scan_directory(&root, &crate::Options::default()).unwrap();
+        assert_eq!(full.len(), saved.len());
+        for (dir, stat) in full {
+            let key = directory_key(&dir).unwrap();
+            assert_eq!(
+                saved.subtree_total(key),
+                Some((stat.physical, stat.files, Freshness::Stale)),
+                "{}",
+                dir.display()
+            );
+        }
+    }
 
     #[test]
     fn snapshot_separates_own_and_descendant_charges_and_keeps_empty_siblings() {
