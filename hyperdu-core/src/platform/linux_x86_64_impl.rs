@@ -121,6 +121,7 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     let mut counted = crate::platform::linux_helpers::FileCounter::new(opt);
     let mut yield_every = opt.dir_yield_every.load(Ordering::Relaxed);
     let mut processed: usize = 0;
+    let mut previous_read = None;
     // Regular files of a large directory go to other workers, see `batch`.
     #[cfg(not(target_env = "musl"))]
     let mut pending = batch::Pending::new();
@@ -131,13 +132,10 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     'read: while !opt.cancel.load(Ordering::Relaxed) {
         #[cfg(any(feature = "prof-tracy", feature = "prof-puffin"))]
         profiling::scope!("getdents64_loop");
-        // When filters may skip most entries, keep the usual full-buffer
-        // reads. A yield counts only entries that pass the filters.
-        let size = if !opt.needs_path_filter && opt.exclude_contains.is_empty() {
-            yield_read::read_size(buf.len(), yield_every, processed)
-        } else {
-            buf.len()
-        };
+        // A filter need not exclude anything. Start with a short read and
+        // adapt to bytes per accepted entry on subsequent reads instead of
+        // discarding a full buffer on each resume.
+        let size = yield_read::adapt_size(buf.len(), yield_every, processed, previous_read);
         let result = yield_read::read(buf.len(), size, &opt.cancel, |len| {
             // SAFETY: both the shortened read and the full-size retry are
             // within buf. The directory stays open for the whole loop.
@@ -172,6 +170,7 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
         if nread == 0 {
             break;
         }
+        previous_read = Some((processed, nread as usize));
         let mut bpos: isize = 0;
         while bpos < nread {
             // Large buffers can contain thousands of entries. Also check within

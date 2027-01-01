@@ -135,3 +135,27 @@ fn short_read_windows_preserve_mixed_name_totals_and_progress() {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn filtered_slices_preserve_sparse_and_dense_results() {
+    let dir = dir_with_files(2048);
+    for (pattern, files) in [("absent", 2048), ("f00", 1048), ("/f0", 0), ("/f000", 1948)] {
+        let mut expected = None;
+        for every in [0, 7, 32, 101] {
+            let opt = Options {
+                threads: 2,
+                exclude_contains: vec![pattern.to_owned()],
+                getdents_buf_bytes: 128 * 1024,
+                ..Options::default()
+            };
+            opt.dir_yield_every.store(every, Ordering::Relaxed);
+            let result = scan_directory(dir.path(), &opt).unwrap();
+            let stat = result[dir.path()];
+            assert_eq!(stat.files, files);
+            let counts = (stat.logical, stat.physical, stat.files);
+            assert_eq!(counts, *expected.get_or_insert(counts));
+            assert_eq!(opt.error_count.load(Ordering::Relaxed), 0);
+        }
+    }
+}
