@@ -1633,6 +1633,28 @@ fn format_time(p: &std::path::Path, when: TimeKindArg, style: &str) -> String {
     String::from("-")
 }
 
+#[cfg(all(test, feature = "time-format"))]
+mod time_format_tests {
+    use super::format_epoch;
+
+    #[test]
+    fn styles_and_strftime_directives_are_rendered_in_utc() {
+        for (style, expected) in [
+            ("iso", "2024-02-29 08:05"),
+            ("long-iso", "2024-02-29 08:05"),
+            ("full-iso", "2024-02-29 08:05:09"),
+            ("+%Y/%m/%d %j", "2024/02/29 060"),
+            ("+%c", "Thu Feb 29 08:05:09 2024"),
+            ("+%x %r", "02/29/24 08:05:09 AM"),
+            ("+%s%%", "1709193909%"),
+            ("+%J", "%J"),
+        ] {
+            assert_eq!(format_epoch(1_709_193_909, style), expected, "{style}");
+        }
+        assert_eq!(format_epoch(-1, "full-iso"), "1969-12-31 23:59:59");
+    }
+}
+
 #[cfg(not(feature = "time-format"))]
 fn format_time(_p: &std::path::Path, _when: TimeKindArg, _style: &str) -> String {
     String::from("-")
@@ -1755,27 +1777,5 @@ mod max_depth_parsing_tests {
             Some(4_294_967_296),
             "a value du accepts must not be capped at u32"
         );
-    }
-}
-
-#[cfg(all(test, feature = "time-format"))]
-mod time_format_tests {
-    use super::format_epoch;
-
-    #[test]
-    fn styles_and_strftime_directives_are_rendered_in_utc() {
-        for (style, expected) in [
-            ("iso", "2024-02-29 08:05"),
-            ("long-iso", "2024-02-29 08:05"),
-            ("full-iso", "2024-02-29 08:05:09"),
-            ("+%Y/%m/%d %j", "2024/02/29 060"),
-            ("+%c", "Thu Feb 29 08:05:09 2024"),
-            ("+%x %r", "02/29/24 08:05:09 AM"),
-            ("+%s%%", "1709193909%"),
-            ("+%J", "%J"),
-        ] {
-            assert_eq!(format_epoch(1_709_193_909, style), expected, "{style}");
-        }
-        assert_eq!(format_epoch(-1, "full-iso"), "1969-12-31 23:59:59");
     }
 }
