@@ -49,6 +49,13 @@ normalize_package_tokens() {
     printf '%s\n' "$out"
 }
 
+# A single pass of the line rewriter updates every occurrence, including
+# a README version and a release URL on the same line. Keep distinct old
+# versions and line numbers separate so a real no-op still fails.
+unique_fixups() {
+    printf '%s\n' "$@" | LC_ALL=C sort -u
+}
+
 self_test() {
     local expected='0.6.0-alpha--beta-+build.1'
     local got
@@ -90,6 +97,14 @@ self_test() {
         *) echo "self-test: package filename was not normalized" >&2; return 1 ;;
     esac
 
+    local first='README.md:11:0.5.0-beta.7:1.0.0'
+    local other='README.md:11:0.5.0-beta.6:1.0.0'
+    local next='README.md:14:0.5.0-beta.7:1.0.0'
+    got="$(unique_fixups "$first" "$other" "$first" "$next")"
+    if [ "$got" != "$(printf '%s\n' "$other" "$first" "$next")" ]; then
+        echo "self-test: incorrect rewrite list for repeated versions" >&2
+        return 1
+    fi
     echo "  version parser self-test OK"
 }
 
@@ -247,7 +262,7 @@ fi
 if [ "$fix" -eq 1 ] && [ "${#fixups[@]}" -gt 0 ]; then
     echo
     echo "==> rewriting the workspace group"
-    for entry in "${fixups[@]}"; do
+    while IFS= read -r entry; do
         file="${entry%%:*}"
         rest="${entry#*:}"
         num="${rest%%:*}"
@@ -286,7 +301,7 @@ if [ "$fix" -eq 1 ] && [ "${#fixups[@]}" -gt 0 ]; then
             echo "  FAILED to rewrite $file:$num" >&2
             unfixable=1
         fi
-    done
+    done < <(unique_fixups "${fixups[@]}")
     echo
     if [ "$unfixable" -ne 0 ]; then
         echo "but this run also found problems --fix cannot touch; see above"
