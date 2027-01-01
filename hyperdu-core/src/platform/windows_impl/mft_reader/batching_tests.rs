@@ -38,6 +38,53 @@ mod batching {
         assert!(reader.is_complete());
     }
 
+    #[test]
+    fn sector_reads_only_stage_misaligned_ranges() {
+        let bytes: Vec<_> = (0..3 * 4096).map(|i| (i % 251) as u8).collect();
+        for sector in [512usize, 4096] {
+            for (offset, len) in [
+                (sector, 2 * sector),
+                (sector + 1, sector),
+                (sector, sector - 1),
+                (sector - 1, 2),
+            ] {
+                let mut buf = vec![0; len];
+                let caller = buf.as_ptr();
+                let direct = offset % sector == 0 && len % sector == 0;
+                assert!(read_sectors(
+                    offset as u64,
+                    sector as u64,
+                    &mut buf,
+                    |start, dst| {
+                        let start = start as usize;
+                        assert_eq!(start, offset - offset % sector);
+                        assert_eq!(dst.len(), (offset + len).next_multiple_of(sector) - start);
+                        assert_eq!(dst.as_ptr() == caller, direct);
+                        dst.copy_from_slice(&bytes[start..start + dst.len()]);
+                        true
+                    }
+                ));
+                assert_eq!(buf, bytes[offset..offset + len]);
+            }
+        }
+    }
+
+    #[test]
+    fn sector_reads_propagate_failure_and_reject_overflow_before_io() {
+        let mut buf = [0; SECTOR];
+        for offset in [0, 1] {
+            assert!(!read_sectors(offset, SECTOR as u64, &mut buf, |_, dst| {
+                dst[0] = 1;
+                false
+            }));
+        }
+        for offset in [u64::MAX, u64::MAX - SECTOR as u64] {
+            assert!(!read_sectors(offset, SECTOR as u64, &mut buf, |_, _| {
+                panic!("wrapped sector range")
+            }));
+        }
+    }
+
     struct Counted<S> {
         inner: S,
         calls: usize,

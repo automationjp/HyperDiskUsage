@@ -495,8 +495,7 @@ fn join_path(prefix: &str, rest: &str) -> std::path::PathBuf {
 pub(crate) struct WindowsVolume {
     handle: windows::Win32::Foundation::HANDLE,
     /// Reads on a volume handle must be aligned to the sector size and a whole
-    /// number of sectors long. MFT records are not, so reads are widened to
-    /// the enclosing sectors and the wanted bytes copied out.
+    /// number of sectors long. Widen only requests that need it.
     sector: u64,
 }
 
@@ -583,39 +582,52 @@ impl VolumeSource for WindowsVolume {
             System::IO::OVERLAPPED,
         };
 
-        // Widen to sector boundaries: a volume handle rejects anything else.
-        let start = offset - (offset % self.sector);
-        let end = (offset + buf.len() as u64).next_multiple_of(self.sector);
-        let span = (end - start) as usize;
-
-        let mut scratch = vec![0u8; span];
-        unsafe {
+        read_sectors(offset, self.sector, buf, |start, dst| unsafe {
             if SetFilePointerEx(self.handle, start as i64, None, FILE_BEGIN).is_err() {
                 return false;
             }
             let mut read = 0u32;
-            if ReadFile(
+            ReadFile(
                 self.handle,
-                Some(scratch.as_mut_slice()),
+                Some(dst),
                 Some(&mut read),
                 None::<*mut OVERLAPPED>,
             )
-            .is_err()
-            {
-                return false;
-            }
-            if (read as usize) < span {
-                return false;
-            }
-        }
-
-        let within = (offset - start) as usize;
-        let Some(slice) = scratch.get(within..within + buf.len()) else {
-            return false;
-        };
-        buf.copy_from_slice(slice);
-        true
+            .is_ok()
+                && read as usize == dst.len()
+        })
     }
+}
+
+/// Sequential windows normally span whole sectors. Let the volume fill them
+/// directly. A failed read may leave partial bytes, which callers discard.
+#[cfg(any(windows, test))]
+fn read_sectors(
+    offset: u64,
+    sector: u64,
+    buf: &mut [u8],
+    read: impl FnOnce(u64, &mut [u8]) -> bool,
+) -> bool {
+    let start = offset - offset % sector;
+    let Some(end) = offset
+        .checked_add(buf.len() as u64)
+        .and_then(|end| end.checked_next_multiple_of(sector))
+    else {
+        return false;
+    };
+    let Ok(span) = usize::try_from(end - start) else {
+        return false;
+    };
+    if span == buf.len() {
+        return read(start, buf);
+    }
+    let mut scratch = vec![0; span];
+    if !read(start, &mut scratch) {
+        return false;
+    }
+    let within = (offset - start) as usize;
+    buf.copy_from_slice(&scratch[within..within + buf.len()]);
+    true
 }
 
 /// Whether this process can open a volume handle at all.
