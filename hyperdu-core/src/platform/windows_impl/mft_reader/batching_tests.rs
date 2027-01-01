@@ -157,6 +157,29 @@ mod batching {
     }
 
     #[test]
+    fn failed_refill_cannot_expose_partial_bytes_at_the_previous_offset() {
+        struct PartialRefill(MemVolume);
+
+        impl VolumeSource for PartialRefill {
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
+                if offset == MFT_LCN * CLUSTER as u64 + 18 * RECORD as u64 && buf.len() > RECORD {
+                    buf[..SECTOR].fill(0xA5);
+                    return false;
+                }
+                self.0.read_at(offset, buf)
+            }
+        }
+
+        let mut reader = MftReader::open(PartialRefill(large_volume(20))).unwrap();
+        reader.window.limit = RECORD * 2;
+        let first = reader.entry(16).unwrap();
+        assert_eq!(reader.entry(18).unwrap().name, "file-18");
+        assert_eq!(reader.entry(16), Some(first));
+        assert_eq!(reader.entry(19).unwrap().name, "file-19");
+        assert!(reader.is_complete());
+    }
+
+    #[test]
     fn random_extension_misses_preserve_the_sequential_window() {
         let (base, ext) = data_extension_fixture(false);
         let mut vol = large_volume(2048);

@@ -66,7 +66,8 @@ impl<S: VolumeSource> MftReader<S> {
             // is capped at this physical extent, even when a record straddles it.
             if prefetch && self.window.limit > 0 {
                 let length = remaining.min(self.window.limit as u64) as usize;
-                self.window.clear();
+                // A successful read overwrites the entire slice. Retain
+                // initialized bytes so a full refill needs no zeroing.
                 self.window.bytes.resize(length, 0);
                 if self.source.read_at(physical, &mut self.window.bytes) {
                     self.window.start = logical;
