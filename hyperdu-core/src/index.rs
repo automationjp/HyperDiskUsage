@@ -279,6 +279,8 @@ const FORMAT_VERSION: u32 = 1;
 /// fields, then the state byte padded out to keep the next field 8-byte
 /// aligned. The parent adds 16 more, so an entry occupies 80 bytes in total.
 const ENTRY_BYTES: usize = 8 * 7 + 8;
+/// Bound the encoder to 80 KiB of records plus the 20-byte version 1 header.
+const SAVE_BLOCK_ENTRIES: usize = 1024;
 
 impl Freshness {
     fn to_byte(self) -> u8 {
@@ -310,29 +312,47 @@ impl Index {
     /// Where the file belongs is a product decision the design document leaves
     /// open, so the caller supplies the path.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let mut buf = Vec::with_capacity(20 + self.entries.len() * (ENTRY_BYTES + 16));
+        use std::io::Write;
+        atomic_save::write(path, |file| {
+            self.write_blocks(|block| file.write_all(block))
+        })
+    }
+
+    fn write_blocks(
+        &self,
+        mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let rows = self.entries.len().min(SAVE_BLOCK_ENTRIES);
+        let mut buf = Vec::with_capacity(20 + rows * (ENTRY_BYTES + 16));
         buf.extend_from_slice(MAGIC);
         buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         buf.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
 
-        for ((dev, ino), e) in &self.entries {
-            buf.extend_from_slice(&dev.to_le_bytes());
-            buf.extend_from_slice(&ino.to_le_bytes());
-            buf.extend_from_slice(&e.own_bytes.to_le_bytes());
-            buf.extend_from_slice(&e.own_files.to_le_bytes());
-            buf.extend_from_slice(&e.subtree_bytes.to_le_bytes());
-            buf.extend_from_slice(&e.subtree_files.to_le_bytes());
-            buf.extend_from_slice(&e.generation.to_le_bytes());
-            // Parent is stored alongside so the tree shape survives a reload;
-            // without it the aggregates cannot be updated after loading.
-            let (pdev, pino) = self.parents.get(&(*dev, *ino)).copied().unwrap_or((0, 0));
-            buf.push(e.state.to_byte());
-            buf.extend_from_slice(&[0u8; 7]); // padding
-            buf.extend_from_slice(&pdev.to_le_bytes());
-            buf.extend_from_slice(&pino.to_le_bytes());
+        // The first block includes the header even when there are no entries.
+        // Further blocks are just records, with no framing on disk.
+        let mut entries = self.entries.iter();
+        loop {
+            for (key, e) in entries.by_ref().take(SAVE_BLOCK_ENTRIES) {
+                buf.extend_from_slice(&key.0.to_le_bytes());
+                buf.extend_from_slice(&key.1.to_le_bytes());
+                buf.extend_from_slice(&e.own_bytes.to_le_bytes());
+                buf.extend_from_slice(&e.own_files.to_le_bytes());
+                buf.extend_from_slice(&e.subtree_bytes.to_le_bytes());
+                buf.extend_from_slice(&e.subtree_files.to_le_bytes());
+                buf.extend_from_slice(&e.generation.to_le_bytes());
+                // Parent is stored alongside so the tree shape survives a reload.
+                let (pdev, pino) = self.parents.get(key).copied().unwrap_or((0, 0));
+                buf.push(e.state.to_byte());
+                buf.extend_from_slice(&[0u8; 7]); // padding
+                buf.extend_from_slice(&pdev.to_le_bytes());
+                buf.extend_from_slice(&pino.to_le_bytes());
+            }
+            write(&buf)?;
+            if entries.len() == 0 {
+                return Ok(());
+            }
+            buf.clear();
         }
-
-        atomic_save::write(path, &buf)
     }
 
     /// Read an index written by [`Index::save`].
@@ -709,6 +729,83 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("index.bin");
         (dir, path)
+    }
+
+    fn wide_index(children: usize) -> Index {
+        let mut ix = Index::new();
+        ix.set_own(ROOT, 17, 1);
+        for ino in 1..=children as u64 {
+            ix.set_own((2, ino), 4096 * ino, 1);
+            ix.link((2, ino), ROOT);
+        }
+        ix
+    }
+
+    #[test]
+    fn snapshot_blocks_keep_the_v1_layout_and_round_trip_across_boundaries() {
+        let full = 80 * SAVE_BLOCK_ENTRIES;
+        for (ix, expected) in [
+            (Index::new(), vec![20]),
+            (wide_index(SAVE_BLOCK_ENTRIES - 1), vec![20 + full]),
+            (
+                wide_index(2 * SAVE_BLOCK_ENTRIES),
+                vec![20 + full, full, 80],
+            ),
+        ] {
+            let mut sizes = Vec::new();
+            ix.write_blocks(|block| {
+                sizes.push(block.len());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(sizes, expected);
+
+            let (_dir, path) = temp_index_path();
+            ix.save(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[..8], b"HDUIDX01");
+            assert_eq!(&bytes[8..12], &1u32.to_le_bytes());
+            assert_eq!(&bytes[12..20], &(ix.len() as u64).to_le_bytes());
+            assert_eq!(bytes.len(), 20 + ix.len() * 80);
+            for row in bytes[20..].chunks_exact(80) {
+                assert_eq!(&row[57..64], &[0; 7]);
+            }
+            let loaded = Index::load(&path).unwrap();
+            assert_eq!(loaded.len(), ix.len());
+            for (&key, &entry) in &ix.entries {
+                assert_eq!(loaded.parent_of(key), ix.parent_of(key));
+                let expected = DirEntry {
+                    state: Freshness::Stale,
+                    ..entry
+                };
+                assert_eq!(loaded.get(key), Some(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_block_error_preserves_the_previous_snapshot_and_removes_the_temp() {
+        use std::io::{Error, ErrorKind, Write};
+        let (dir, path) = temp_index_path();
+        wide_index(1).save(&path).unwrap();
+        let previous = std::fs::read(&path).unwrap();
+        let ix = wide_index(2 * SAVE_BLOCK_ENTRIES);
+        let mut blocks = 0;
+        let error = atomic_save::write(&path, |file| {
+            ix.write_blocks(|block| {
+                blocks += 1;
+                if blocks == 2 {
+                    file.write_all(&block[..17])?;
+                    return Err(Error::new(ErrorKind::WriteZero, "injected block failure"));
+                }
+                file.write_all(block)
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WriteZero);
+        assert_eq!(blocks, 2);
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
