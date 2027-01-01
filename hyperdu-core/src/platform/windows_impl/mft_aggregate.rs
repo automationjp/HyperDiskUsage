@@ -149,7 +149,7 @@ pub(crate) fn try_to_stat_map(
     root_prefix: &str,
     compute_physical: bool,
 ) -> Option<crate::StatMap> {
-    let mut records = HashMap::new();
+    let mut records = HashMap::with_capacity(entries.len());
     for entry in entries {
         if entry.record < 16
             || records.insert(entry.record, entry).is_some()
@@ -160,16 +160,21 @@ pub(crate) fn try_to_stat_map(
             return None;
         }
     }
-    // None means a known NTFS metadata subtree, not an unresolved user path.
-    let mut paths: HashMap<u64, Option<String>> =
-        HashMap::from([(ROOT_RECORD, Some(String::new()))]);
+    // Only validated directory IDs can own bytes. A present None denotes a
+    // known NTFS metadata subtree; a missing ID still rejects the entire scan.
+    let mut directories =
+        HashMap::from([(ROOT_RECORD, Some((String::new(), crate::Stat::default())))]);
+    let prefix_units = root_prefix.encode_utf16().count();
     for directory in entries.iter().filter(|entry| entry.is_directory) {
+        if directories.contains_key(&directory.record) {
+            continue;
+        }
         let mut chain = Vec::new();
         let mut active = HashSet::new();
         let mut current = directory.record;
         let mut path = loop {
-            if let Some(path) = paths.get(&current) {
-                break path.clone();
+            if let Some(resolved) = directories.get(&current) {
+                break resolved.as_ref().map(|(path, _)| path.clone());
             }
             if current < 16 {
                 break None;
@@ -188,49 +193,46 @@ pub(crate) fn try_to_stat_map(
                 }
                 value.push_str(&entry.name);
                 // Decline unrepresentable paths instead of returning a partial map.
-                if value.encode_utf16().count() + root_prefix.encode_utf16().count() + 1 > 32767 {
+                if value.encode_utf16().count() + prefix_units + 1 > 32767 {
                     return None;
                 }
             }
-            paths.insert(entry.record, path.clone());
+            directories.insert(
+                entry.record,
+                path.clone().map(|path| (path, crate::Stat::default())),
+            );
         }
     }
-    let mut map = crate::StatMap::default();
-    map.insert(PathBuf::from(root_prefix), crate::Stat::default());
-    for directory in entries.iter().filter(|entry| entry.is_directory) {
-        if let Some(path) = paths.get(&directory.record)? {
-            if map
-                .insert(join_path(root_prefix, path), crate::Stat::default())
-                .is_some()
-            {
-                return None;
-            }
-        }
-    }
+    drop(records);
     let mut total = crate::Stat::default();
     for file in entries.iter().filter(|entry| !entry.is_directory) {
         if file.parent < 16 && file.parent != ROOT_RECORD {
             continue;
         }
-        let Some(parent) = paths.get(&file.parent)? else {
+        let Some((_, stat)) = directories.get_mut(&file.parent)? else {
             continue;
+        };
+        let physical = if compute_physical {
+            file.sizes.allocated_size
+        } else {
+            file.sizes.real_size
         };
         // Checking the complete sum also prevents overflow during later rollup.
         total.files = total.files.checked_add(1)?;
         total.logical = total.logical.checked_add(file.sizes.real_size)?;
-        total.physical = total.physical.checked_add(if compute_physical {
-            file.sizes.allocated_size
-        } else {
-            file.sizes.real_size
-        })?;
-        let stat = map.get_mut(&join_path(root_prefix, parent))?;
+        total.physical = total.physical.checked_add(physical)?;
         stat.files = stat.files.checked_add(1)?;
         stat.logical = stat.logical.checked_add(file.sizes.real_size)?;
-        stat.physical = stat.physical.checked_add(if compute_physical {
-            file.sizes.allocated_size
-        } else {
-            file.sizes.real_size
-        })?;
+        stat.physical = stat.physical.checked_add(physical)?;
+    }
+    // Materialize and hash each output path once, including empty directories
+    // and the volume root. Do not merge two distinct IDs with the same path.
+    let mut map = crate::StatMap::default();
+    map.reserve(directories.len());
+    for (path, stat) in directories.into_values().flatten() {
+        if map.insert(join_path(root_prefix, &path), stat).is_some() {
+            return None;
+        }
     }
     Some(map)
 }
@@ -304,6 +306,48 @@ mod tests {
     }
 
     #[test]
+    fn checked_aggregation_keeps_direct_totals_by_parent_in_both_size_modes() {
+        let mut entries = vec![
+            entry(18, 17, "same-name", false),
+            entry(19, ROOT_RECORD, "same-name", false),
+            entry(20, 16, "same-name", false),
+            entry(21, 17, "second", false),
+            entry(22, ROOT_RECORD, "empty", true),
+            entry(17, 16, "nested", true),
+            entry(16, ROOT_RECORD, "dir", true),
+        ];
+        for _ in 0..2 {
+            for physical in [false, true] {
+                let map = values(try_to_stat_map(&entries, "C:\\", physical).unwrap());
+                assert_eq!(map.len(), 4);
+                let bytes = |n: u64, logical: u64| if physical { n * 4096 } else { logical };
+                assert_eq!(map[&PathBuf::from("C:\\")], (1, 20, bytes(19, 20)));
+                assert_eq!(map[&PathBuf::from("C:\\dir")], (1, 21, bytes(20, 21)));
+                assert_eq!(
+                    map[&PathBuf::from("C:\\dir\\nested")],
+                    (2, 41, bytes(39, 41))
+                );
+                assert_eq!(map[&PathBuf::from("C:\\empty")], (0, 0, 0));
+            }
+            entries.reverse();
+        }
+    }
+
+    #[test]
+    fn checked_aggregation_rejects_overflow_across_different_parents() {
+        let mut entries = vec![
+            entry(16, ROOT_RECORD, "dir", true),
+            entry(17, ROOT_RECORD, "a", false),
+            entry(18, 16, "b", false),
+        ];
+        entries[1].sizes.allocated_size = u64::MAX;
+        assert!(try_to_stat_map(&entries, "C:\\", true).is_none());
+        assert!(try_to_stat_map(&entries, "C:\\", false).is_some());
+        entries[1].sizes.real_size = u64::MAX;
+        assert!(try_to_stat_map(&entries, "C:\\", false).is_none());
+    }
+
+    #[test]
     fn duplicate_ids_path_collisions_and_nondirectory_parents_match_legacy() {
         let entries = vec![
             entry(16, ROOT_RECORD, "old-name", true),
@@ -374,7 +418,7 @@ mod tests {
             } {
                 let start = std::time::Instant::now();
                 let result = if optimized {
-                    to_stat_map(&entries, "C:\\", false, true)
+                    try_to_stat_map(&entries, "C:\\", true).unwrap()
                 } else {
                     oracle(&entries, "C:\\", false, true)
                 };
