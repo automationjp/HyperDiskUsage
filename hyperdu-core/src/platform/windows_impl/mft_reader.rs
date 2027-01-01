@@ -28,9 +28,8 @@ pub(crate) use progress::ReadProgress;
 #[cfg(test)]
 use super::mft::build_path;
 use super::mft::{
-    allocated_clusters, apply_fixups, attr_type, distinct_links, namespace, parse_boot_sector,
-    parse_file_name, parse_record_header, parse_run_list, Attributes, DataSizes, FileName,
-    Geometry, Run,
+    allocated_clusters, apply_fixups, attr_type, namespace, parse_boot_sector, parse_file_name,
+    parse_record_header, parse_run_list, Attributes, DataSizes, FileName, Geometry, Run,
 };
 
 /// Somewhere MFT bytes can be read from: a volume handle in production, a
@@ -286,7 +285,9 @@ impl<S: VolumeSource> MftReader<S> {
             return None;
         }
 
-        let mut names: Vec<FileName> = Vec::new();
+        let mut chosen: Option<FileName> = None;
+        let mut name_count = 0;
+        let mut mixed_parents = false;
         let mut source = SizeSource::default();
         let mut reparse_tag = None;
         for attr in Attributes::new(&rec, &header) {
@@ -298,15 +299,25 @@ impl<S: VolumeSource> MftReader<S> {
                         self.complete = false;
                         return None;
                     };
-                    // Lossy display names must never collapse distinct NTFS paths.
-                    let units = value[66..66 + usize::from(value[64]) * 2]
-                        .chunks_exact(2)
-                        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
-                    if !f.name.encode_utf16().eq(units) || f.namespace > namespace::WIN32_AND_DOS {
+                    if f.namespace > namespace::WIN32_AND_DOS {
                         self.complete = false;
                         return None;
                     }
-                    names.push(f);
+                    // DOS aliases contribute to the on-disk count, never to
+                    // attribution. Every name, even an alias, must parse.
+                    name_count += 1;
+                    if f.is_dos_alias() {
+                        continue;
+                    }
+                    if let Some(first) = &chosen {
+                        mixed_parents |= first.parent != f.parent;
+                        // Keep the first Win32-capable name. A POSIX-only
+                        // link is the fallback if no such name appears.
+                        if first.namespace != namespace::POSIX || f.namespace == namespace::POSIX {
+                            continue;
+                        }
+                    }
+                    chosen = Some(f);
                 }
                 attr_type::ATTRIBUTE_LIST => source.has_attribute_list = true,
                 // $REPARSE_POINT, resident REPARSE_DATA_BUFFER header.
@@ -326,12 +337,7 @@ impl<S: VolumeSource> MftReader<S> {
                 _ => {}
             }
         }
-        let links = distinct_links(&names);
-        let Some(chosen) = links
-            .iter()
-            .find(|f| f.namespace == namespace::WIN32 || f.namespace == namespace::WIN32_AND_DOS)
-            .or_else(|| links.first())
-        else {
+        let Some(chosen) = chosen else {
             self.complete = false;
             return None;
         };
@@ -353,9 +359,7 @@ impl<S: VolumeSource> MftReader<S> {
         // between folders. Incomplete/extension-resident link names also cannot
         // establish which folders own the bytes. Decline, never guess.
         // NTFS's on-disk count includes DOS aliases; only attribution excludes them.
-        if names.len() != usize::from(header.hard_link_count)
-            || links.iter().any(|name| name.parent != chosen.parent)
-        {
+        if name_count != usize::from(header.hard_link_count) || mixed_parents {
             self.complete = false;
             return None;
         }
@@ -379,7 +383,7 @@ impl<S: VolumeSource> MftReader<S> {
         Some(Entry {
             record: number,
             parent: chosen.parent,
-            name: chosen.name.clone(),
+            name: chosen.name,
             is_directory: header.is_directory,
             // Directories have no unnamed file stream; never use stale name sizes.
             sizes: sizes.unwrap_or_default(),

@@ -37,6 +37,64 @@ mod namespace_tests {
         assert!(source.is_complete());
     }
 
+    fn with_namespaces(parents: &[u64], namespaces: &[u8]) -> Vec<u8> {
+        assert_eq!(parents.len(), namespaces.len());
+        let mut record = multiple_names(parents);
+        let mut offset = 64;
+        for &ns in namespaces {
+            record[offset + 24 + 65] = ns;
+            offset +=
+                u32::from_le_bytes(record[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        }
+        record
+    }
+
+    #[test]
+    fn name_selection_prefers_first_win32_link_and_checks_every_parent() {
+        use namespace::{DOS, POSIX, WIN32, WIN32_AND_DOS};
+        for (names, index) in [
+            ([POSIX, WIN32_AND_DOS, WIN32], 1),
+            ([WIN32, WIN32_AND_DOS, POSIX], 0),
+            ([DOS, POSIX, POSIX], 1),
+            ([DOS, POSIX, WIN32], 2),
+        ] {
+            let mut source = reader(with_namespaces(&[ROOT_RECORD; 3], &names));
+            let entry = source.entry(16).unwrap();
+            assert_eq!(entry.name, format!("link-{index}"));
+            assert_eq!(entry.hard_link_count, 3);
+            assert!(source.is_complete());
+        }
+        for (parents, names) in [
+            ([17, ROOT_RECORD, ROOT_RECORD], [POSIX, WIN32, WIN32]),
+            ([ROOT_RECORD, ROOT_RECORD, 17], [WIN32, WIN32, POSIX]),
+            ([ROOT_RECORD; 3], [DOS; 3]),
+            ([ROOT_RECORD; 3], [WIN32, POSIX, 4]),
+        ] {
+            let mut source = reader(with_namespaces(&parents, &names));
+            assert!(source.entry(16).is_none());
+            assert!(!source.is_complete());
+        }
+    }
+
+    #[test]
+    fn literal_replacement_character_and_surrogate_pairs_survive_but_bad_aliases_decline() {
+        let name = "資料𠮷\u{fffd}.txt";
+        let mut source = reader(file_record(ROOT_RECORD, name, 4096, 71, 1));
+        assert_eq!(source.entry(16).unwrap().name, name);
+        assert!(source.is_complete());
+
+        for invalid in [0xd800u16, 0xdc00] {
+            let mut record =
+                with_namespaces(&[ROOT_RECORD; 2], &[namespace::WIN32, namespace::DOS]);
+            let first_len = u32::from_le_bytes(record[68..72].try_into().unwrap()) as usize;
+            let name_offset = 64 + first_len + 24 + 66;
+            record[name_offset..name_offset + 2].copy_from_slice(&invalid.to_le_bytes());
+            let mut source = reader(record);
+            assert!(source.entry(16).is_none());
+            assert!(!source.is_complete());
+        }
+    }
+
     #[test]
     fn cross_parent_hardlinks_decline_instead_of_guessing_folder_attribution() {
         let mut source = reader(multiple_names(&[ROOT_RECORD, 17]));
@@ -62,13 +120,19 @@ mod namespace_tests {
         for tag in [0xA000_0003, 0xA000_000C] {
             let mut source = reader(reparse_record(tag, 0));
             assert!(source.entry(16).is_none());
-            assert!(source.is_complete(), "known no-follow entry is intentionally omitted");
+            assert!(
+                source.is_complete(),
+                "known no-follow entry is intentionally omitted"
+            );
         }
     }
 
     #[test]
     fn provider_reparse_and_invalid_length_decline_the_entire_raw_result() {
-        for record in [reparse_record(0x8000_0017, 0), reparse_record(0xA000_0003, 100)] {
+        for record in [
+            reparse_record(0x8000_0017, 0),
+            reparse_record(0xA000_0003, 100),
+        ] {
             let mut source = reader(record);
             assert!(source.entry(16).is_none());
             assert!(!source.is_complete());
