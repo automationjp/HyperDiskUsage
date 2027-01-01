@@ -111,6 +111,42 @@ mod batching {
     }
 
     #[test]
+    fn fragmented_run_lookups_handle_rewinds_and_random_extension_reads() {
+        let mut vol = large_volume(36);
+        let start = MFT_LCN as usize * CLUSTER;
+        let mft = &mut vol.0[start..start + RECORD];
+        // Metadata stays in clusters 4..8. The next four clusters are
+        // reached in reverse physical order, followed by cluster 12.
+        let runs = [
+            0x11, 4, 4, 0x11, 1, 7, 0x11, 1, 255, 0x11, 1, 255, 0x11, 1, 255, 0x11, 1, 4, 0,
+        ];
+        mft[128..128 + runs.len()].copy_from_slice(&runs);
+        mft[68..72].copy_from_slice(&88u32.to_le_bytes());
+        set_used(mft, 152);
+        for limit in [0, SECTOR, 3 * RECORD, 1024 * 1024] {
+            let mut reader = MftReader::open(MemVolume(vol.0.clone())).unwrap();
+            reader.window.limit = limit;
+            for (number, physical) in [
+                (16, 28),
+                (20, 24),
+                (31, 19),
+                (32, 32),
+                (19, 31),
+                (25, 21),
+                (16, 28),
+            ] {
+                let entry = reader.entry(number).unwrap();
+                assert_eq!(entry.name, format!("file-{physical}"));
+                assert_eq!(entry.sizes.real_size, physical);
+                assert!(reader.read_record(16).is_some());
+                assert!(reader.read_record(35).is_some());
+            }
+            assert!(reader.read_record(36).is_none());
+            assert!(reader.is_complete());
+        }
+    }
+
+    #[test]
     fn a_split_record_follows_the_next_extent_and_fixups_never_mutate_cache() {
         let mut boot = boot_sector();
         boot[13] = 1; // 512-byte clusters, 1024-byte records.

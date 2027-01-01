@@ -5,6 +5,10 @@ use super::{MftReader, VolumeSource};
 pub(super) struct ReadWindow {
     start: u64,
     bytes: Vec<u8>,
+    // Logical byte offset and index of the most recent sequential extent.
+    // The run list can grow during bootstrap but never reorders its prefix.
+    run_start: u64,
+    run_index: usize,
     pub(super) limit: usize,
 }
 
@@ -13,6 +17,8 @@ impl Default for ReadWindow {
         Self {
             start: 0,
             bytes: Vec::new(),
+            run_start: 0,
+            run_index: 0,
             limit: 1024 * 1024,
         }
     }
@@ -47,20 +53,7 @@ impl<S: VolumeSource> MftReader<S> {
                     continue;
                 }
             }
-            let mut run_start = 0u64;
-            let mut mapped = None;
-            for run in &self.runs {
-                let length = run.length.checked_mul(cluster)?;
-                let end = run_start.checked_add(length)?;
-                if logical < end {
-                    let within = logical.checked_sub(run_start)?;
-                    let physical = run.lcn?.checked_mul(cluster)?.checked_add(within)?;
-                    mapped = Some((physical, end - logical));
-                    break;
-                }
-                run_start = end;
-            }
-            let (physical, remaining) = mapped?;
+            let (physical, remaining) = self.locate_extent(logical, cluster, prefetch)?;
             let take = (size - filled).min(usize::try_from(remaining).unwrap_or(usize::MAX));
             // Random extension misses bypass the sequential window. The range
             // is capped at this physical extent, even when a record straddles it.
@@ -86,5 +79,30 @@ impl<S: VolumeSource> MftReader<S> {
             filled += take;
         }
         Some(buf)
+    }
+
+    fn locate_extent(&mut self, logical: u64, cluster: u64, prefetch: bool) -> Option<(u64, u64)> {
+        // Resume a forward scan at its last extent. Backward lookups
+        // start at zero, and extension reads never move this cursor.
+        let (first, mut run_start) = if self.runs.len() > 1 && logical >= self.window.run_start {
+            (self.window.run_index, self.window.run_start)
+        } else {
+            (0, 0)
+        };
+        for (index, run) in self.runs.iter().enumerate().skip(first) {
+            let length = run.length.checked_mul(cluster)?;
+            let end = run_start.checked_add(length)?;
+            if logical < end {
+                let within = logical.checked_sub(run_start)?;
+                let physical = run.lcn?.checked_mul(cluster)?.checked_add(within)?;
+                if prefetch && self.runs.len() > 1 {
+                    self.window.run_start = run_start;
+                    self.window.run_index = index;
+                }
+                return Some((physical, end - logical));
+            }
+            run_start = end;
+        }
+        None
     }
 }
