@@ -27,7 +27,7 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
         return batch::process_batch(ctx, dctx, batch, map);
     }
     #[cfg(not(target_env = "musl"))]
-    let query = strict::Query::new(opt);
+    let mut query = strict::Query::new(opt);
     #[cfg(not(target_env = "musl"))]
     let strict_accounting = query.strict;
     #[cfg(target_env = "musl")]
@@ -225,7 +225,7 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
                 counted.record(name_slice, 4096, 4096);
             } else {
                 #[cfg(not(target_env = "musl"))]
-                account_entry(ctx, dctx, fd, &query, name, stat_cur, &mut counted);
+                account_entry(ctx, dctx, fd, &mut query, name, stat_cur, &mut counted);
                 #[cfg(target_env = "musl")]
                 {
                     let child_path = dir.join(std::ffi::OsStr::from_bytes(name_slice));
@@ -277,7 +277,7 @@ fn account_entry(
     ctx: &ScanContext,
     dctx: &DirContext,
     fd: libc::c_int,
-    query: &strict::Query,
+    query: &mut strict::Query,
     name: &std::ffi::CStr,
     stat_cur: &mut crate::Stat,
     counted: &mut crate::platform::linux_helpers::FileCounter,

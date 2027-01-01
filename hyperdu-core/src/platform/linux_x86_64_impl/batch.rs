@@ -142,7 +142,7 @@ fn run(
 ) {
     let opt = ctx.options;
     let dir = dctx.dir;
-    let query = super::strict::Query::new(opt);
+    let mut query = super::strict::Query::new(opt);
     let mut counted = crate::platform::linux_helpers::FileCounter::new(opt);
     let mut remaining = names;
     for _ in 0..count {
@@ -155,7 +155,7 @@ fn run(
             break;
         };
         remaining = &remaining[name.to_bytes_with_nul().len()..];
-        super::account_entry(ctx, dctx, fd, &query, name, stat_cur, &mut counted);
+        super::account_entry(ctx, dctx, fd, &mut query, name, stat_cur, &mut counted);
     }
     counted.flush(ctx, opt, dir);
 }
