@@ -1,6 +1,42 @@
-use std::{ffi::CString, mem::MaybeUninit};
+use std::{
+    ffi::{CString, OsStr},
+    mem::MaybeUninit,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+};
 
 use crate::Options;
+
+/// Per-directory workspace for filters that see a full path. Keep the original
+/// separator spelling and arbitrary Unix bytes, exactly as Path::join would.
+/// Only the synchronous match borrows this buffer; jobs own their paths.
+pub(super) struct FilterPath {
+    bytes: Vec<u8>,
+    prefix_len: usize,
+}
+
+impl FilterPath {
+    pub(super) fn new(dir: &Path) -> Self {
+        let prefix = dir.as_os_str().as_bytes();
+        let mut bytes = Vec::with_capacity(prefix.len() + 1 + 64);
+        bytes.extend_from_slice(prefix);
+        if !prefix.is_empty() && !prefix.ends_with(b"/") {
+            bytes.push(b'/');
+        }
+        Self {
+            prefix_len: bytes.len(),
+            bytes,
+        }
+    }
+
+    #[inline]
+    pub(super) fn child(&mut self, name: &[u8]) -> &Path {
+        // getdents64 returns a single component, never an absolute path.
+        self.bytes.truncate(self.prefix_len);
+        self.bytes.extend_from_slice(name);
+        Path::new(OsStr::from_bytes(&self.bytes))
+    }
+}
 
 // On glibc targets we prefer statx to minimize syscalls and fetch fields efficiently.
 // musl targets lack some statx definitions in libc; provide a metadata/fstatat fallback.
@@ -383,14 +419,11 @@ impl FileCounter {
         let files = std::mem::take(&mut self.files);
         let bytes = std::mem::take(&mut self.bytes);
         ctx.report_progress_batch(opt, files, bytes, || match self.sample.as_ref() {
-            Some(slot) if !slot.name.is_empty() => {
-                use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-                (
-                    dir.join(OsStr::from_bytes(&slot.name)),
-                    slot.logical,
-                    slot.physical,
-                )
-            }
+            Some(slot) if !slot.name.is_empty() => (
+                dir.join(OsStr::from_bytes(&slot.name)),
+                slot.logical,
+                slot.physical,
+            ),
             _ => (dir.to_path_buf(), 0, 0),
         });
     }
@@ -409,6 +442,31 @@ pub fn packed_dev(dev: libc::dev_t) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_paths_preserve_join_bytes_and_reuse_capacity() {
+        for dir in ["", ".", "/", "relative/", "/var/資料//", "./a/../b"] {
+            let dir = Path::new(dir);
+            let mut scratch = FilterPath::new(dir);
+            let longest = [b'X'; 255];
+            scratch.child(&longest);
+            let allocation = scratch.bytes.as_ptr();
+            for name in [
+                b"x".as_slice(),
+                b"not-utf8-\xff",
+                "資料".as_bytes(),
+                &longest,
+            ] {
+                let expected = dir.join(OsStr::from_bytes(name));
+                let actual = scratch.child(name);
+                assert_eq!(
+                    actual.as_os_str().as_bytes(),
+                    expected.as_os_str().as_bytes()
+                );
+                assert_eq!(scratch.bytes.as_ptr(), allocation);
+            }
+        }
+    }
 
     #[test]
     fn packed_dev_matches_the_statx_encoding() {

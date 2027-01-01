@@ -35,9 +35,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
     const SYS_GETDENTS64: libc::c_long = 217; // x86_64
-                                              // Fast-path: if exclude patterns contain no path separators, we can
-                                              // skip per-file full path construction and rely on name-bytes matching.
-    let fast_exclude = should_fast_exclude(opt);
     let c_path = match CString::new(dir.as_os_str().as_bytes()) {
         Ok(s) => s,
         Err(_) => return,
@@ -118,6 +115,8 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     // building a PathBuf for every file costs more than the scan itself once the
     // sizes come from a cheap `statx`.
     let mut counted = crate::platform::linux_helpers::FileCounter::new(opt);
+    let mut filter_path =
+        (!should_fast_exclude(opt)).then(|| crate::platform::linux_helpers::FilterPath::new(dir));
     let mut yield_every = opt.dir_yield_every.load(Ordering::Relaxed);
     let mut processed: usize = 0;
     // Regular files of a large directory go to other workers, see `batch`.
@@ -186,10 +185,8 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
             let is_dir_hint = dtype == libc::DT_DIR;
             let is_lnk = dtype == libc::DT_LNK;
 
-            if !fast_exclude {
-                use std::ffi::OsStr;
-                let child_path = dir.join(OsStr::from_bytes(name_slice));
-                if crate::path_excluded(&child_path, opt) {
+            if let Some(path) = &mut filter_path {
+                if crate::path_excluded(path.child(name_slice), opt) {
                     bpos += d_reclen;
                     continue;
                 }
