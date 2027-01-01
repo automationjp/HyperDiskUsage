@@ -18,6 +18,31 @@ pub(super) fn read_size(full: usize, every: usize, processed: usize) -> usize {
     remaining.saturating_mul(64).clamp(4096, full)
 }
 
+/// Estimate bytes needed to reach the boundary with the most recent
+/// sample. Switch to a full read when all entries were skipped. No entry
+/// count or resume cookie depends on this hint.
+#[inline]
+pub(super) fn adapt_size(
+    full: usize,
+    every: usize,
+    processed: usize,
+    previous: Option<(usize, usize)>,
+) -> usize {
+    let base = read_size(full, every, processed);
+    if base == full {
+        return full;
+    }
+    let Some((before, bytes)) = previous else {
+        return base;
+    };
+    let accepted = processed - before;
+    if accepted == 0 {
+        return full;
+    }
+    let remaining = every - processed % every;
+    (bytes.saturating_mul(remaining) / accepted).clamp(base, full)
+}
+
 /// EINVAL can mean the first pending record did not fit in the shortened
 /// buffer. No record has been returned, so retry once at the original size
 /// on the same open descriptor. Other errors retain the original errno.
@@ -56,6 +81,18 @@ mod tests {
         assert_eq!(read_size(BUFFER, 5000, 4096), 904 * 64);
         // Interval changed while scanning: next multiple of 1,000 is 5,000.
         assert_eq!(read_size(BUFFER, 1000, 4096), 904 * 64);
+    }
+
+    #[test]
+    fn adapt_to_sparse_and_empty_results_without_exceeding_the_buffer() {
+        let full = 128 * 1024;
+        assert_eq!(adapt_size(full, 32, 0, None), 4096);
+        assert_eq!(adapt_size(full, 32, 0, Some((0, 4096))), full);
+        assert_eq!(adapt_size(full, 32, 4, Some((0, 4096))), 28 * 1024);
+        assert_eq!(adapt_size(full, 32, 31, Some((4, 28 * 1024))), 4096);
+        assert_eq!(adapt_size(full, 32, 1, Some((0, full))), full);
+        assert_eq!(adapt_size(full, 0, 4, Some((0, 4096))), full);
+        assert_eq!(adapt_size(512, 1, 0, None), 512);
     }
 
     #[test]
