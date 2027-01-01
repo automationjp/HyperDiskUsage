@@ -8,9 +8,9 @@ use windows::{
         Foundation::{CloseHandle, HANDLE},
         Storage::FileSystem::{
             CreateFileW, FileStandardInfo, GetCompressedFileSizeW, GetFileInformationByHandle,
-            GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-            OPEN_EXISTING,
+            GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
         },
     },
 };
@@ -269,6 +269,19 @@ pub(super) fn file_id_by_path(wide_nul: &[u16]) -> Option<(u64, u64)> {
     r.ok()?;
     let id = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
     Some((info.dwVolumeSerialNumber as u64, id))
+}
+
+/// Whether the object at `wide_nul` is on NTFS. Asked of an open handle rather
+/// than a drive letter so a volume mounted in a folder answers for itself.
+pub(super) fn is_ntfs_by_path(wide_nul: &[u16]) -> bool {
+    let Some(h) = open_for_attributes(wide_nul) else {
+        return false;
+    };
+    let mut name = [0u16; 16];
+    let r = unsafe { GetVolumeInformationByHandleW(h, None, None, None, None, Some(&mut name)) };
+    let _ = unsafe { CloseHandle(h) };
+    let ntfs = "NTFS\0".encode_utf16();
+    r.is_ok() && ntfs.zip(name).all(|(want, got)| want == got)
 }
 
 /// `(volume serial, file index)` of an already-open object. No extra syscall

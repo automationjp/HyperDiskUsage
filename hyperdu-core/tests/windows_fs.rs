@@ -59,6 +59,35 @@ fn counts_files_and_rolls_up_without_parent_of_root() {
     );
 }
 
+/// The backend skips the closing enumeration call when the first reply is at
+/// most half full. Sweep entry counts across that threshold and across the
+/// 64 KiB reply limit, where stopping too early would drop files.
+#[test]
+fn every_file_is_counted_around_the_single_reply_threshold() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 200-character names make ~480-byte records: half a reply is ~68 of them
+    // and a full reply ~136.
+    let counts = [0usize, 1, 66, 67, 68, 69, 70, 134, 135, 136, 137, 138, 300];
+    for n in counts {
+        let dir = tmp.path().join(format!("d{n}"));
+        fs::create_dir(&dir).unwrap();
+        for i in 0..n {
+            // Extended prefix: these names can exceed MAX_PATH.
+            let path = format!(r"\\?\{}\{i:0>200}", dir.display());
+            fs::write(path, [b'x'; 3]).unwrap();
+        }
+    }
+    for count_hardlinks in [false, true] {
+        let mut opt = quiet_opts();
+        opt.count_hardlinks = count_hardlinks;
+        let map = scan_directory(tmp.path(), &opt).unwrap();
+        for n in counts {
+            let s = stat_of(&map, &tmp.path().join(format!("d{n}")));
+            assert_eq!((s.files, s.logical), (n as u64, 3 * n as u64), "{n} files");
+        }
+    }
+}
+
 #[test]
 fn logical_only_reports_logical_as_physical() {
     let tmp = tempfile::tempdir().unwrap();

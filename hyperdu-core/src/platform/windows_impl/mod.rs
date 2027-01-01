@@ -43,6 +43,12 @@ pub fn volume_id(path: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether `path` lives on NTFS. SMB servers can claim to be NTFS too, so this
+/// says nothing about locality; pair it with `local_root_volume_for_reuse`.
+pub(crate) fn is_ntfs(path: &std::path::Path) -> bool {
+    entry::is_ntfs_by_path(&path::to_wide_for_open(path))
+}
+
 /// Only a resolved fixed-drive root can seed the no-follow volume shortcut.
 /// Remote/unknown roots retain per-directory identity queries (notably SMB DFS).
 pub(crate) fn local_root_volume_for_reuse(root: &std::path::Path) -> Option<u64> {
@@ -51,27 +57,6 @@ pub(crate) fn local_root_volume_for_reuse(root: &std::path::Path) -> Option<u64>
     let drive = disk_root(&resolved)?;
     let drive_type = unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) };
     reusable_volume(drive_type, volume_id(&resolved))
-}
-
-/// Whether the volume holding `root` is NTFS. Any failure answers no.
-pub(crate) fn root_is_ntfs(root: &std::path::Path) -> bool {
-    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetVolumeInformationW};
-    let Some(drive) = root.canonicalize().ok().as_deref().and_then(disk_root) else {
-        return false;
-    };
-    let mut name = [0u16; 32];
-    let ok = unsafe {
-        GetVolumeInformationW(
-            PCWSTR(drive.as_ptr()),
-            None,
-            None,
-            None,
-            None,
-            Some(&mut name),
-        )
-    };
-    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    ok.is_ok() && String::from_utf16_lossy(&name[..len]) == "NTFS"
 }
 
 fn disk_root(path: &std::path::Path) -> Option<[u16; 4]> {

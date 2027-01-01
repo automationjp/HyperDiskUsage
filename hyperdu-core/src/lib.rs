@@ -323,11 +323,11 @@ pub struct Options {
     #[cfg(windows)]
     #[doc(hidden)]
     pub windows_root_volume: Option<Arc<AtomicU64>>,
-    /// The scan root sits on a local NTFS volume, so a directory query that
-    /// came back with room to spare is known to be the last one.
+    /// Filled in by the scan bootstrap: `windows_root_volume` is NTFS, so a
+    /// directory listing that leaves ample room in its first reply is complete.
     #[cfg(windows)]
     #[doc(hidden)]
-    pub windows_ntfs_local: bool,
+    pub windows_root_ntfs: bool,
     /// How much I/O the scan may cause. See [`IoProfile`].
     pub io_profile: IoProfile,
     /// Ask the kernel to read ahead of the scan. `None` lets the profile decide.
@@ -424,7 +424,7 @@ impl Default for Options {
             #[cfg(windows)]
             windows_root_volume: None,
             #[cfg(windows)]
-            windows_ntfs_local: false,
+            windows_root_ntfs: false,
             compat_mode: CompatMode::HyperDU,
             count_hardlinks: false,
             inode_cache: None,
@@ -1106,17 +1106,14 @@ fn prepare_options(root: &Path, opt: &Options, threads: usize) -> Arc<Options> {
     #[cfg(windows)]
     {
         // Never inherit another scan's serial or invalidation state.
-        compiled.windows_root_volume = if !compiled.count_hardlinks && !follows_links(&compiled) {
+        compiled.windows_root_volume = if !follows_links(&compiled) {
             platform::local_root_volume_for_reuse(root)
                 .map(|volume| Arc::new(AtomicU64::new(volume)))
         } else {
             None
         };
-    }
-    #[cfg(windows)]
-    {
-        compiled.windows_ntfs_local =
-            compiled.windows_root_volume.is_some() && platform::root_is_ntfs(root);
+        compiled.windows_root_ntfs =
+            compiled.windows_root_volume.is_some() && platform::is_ntfs(root);
     }
     #[cfg(not(windows))]
     if compiled.one_file_system {
@@ -1467,6 +1464,7 @@ mod tests {
             2,
         );
         assert!(follow.windows_root_volume.is_none());
+        assert!(!follow.windows_root_ntfs);
         assert!(follow.visited_dirs.is_some());
     }
 
