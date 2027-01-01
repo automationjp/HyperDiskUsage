@@ -31,6 +31,19 @@ mod batching {
     }
 
     #[test]
+    fn a_single_nonzero_byte_cannot_hide_in_an_empty_slot() {
+        let mut vol = volume(with_metadata_records(vec![vec![0; RECORD]], 5));
+        let start = MFT_LCN as usize * CLUSTER + 16 * RECORD;
+        for pos in 0..RECORD {
+            vol.0[start + pos] = 1;
+            let mut reader = MftReader::open(&mut vol).unwrap();
+            assert!(reader.entries().is_empty());
+            assert!(!reader.is_complete(), "nonzero byte at {pos}");
+            vol.0[start + pos] = 0;
+        }
+    }
+
+    #[test]
     fn valid_inactive_and_zero_slots_are_not_read_failures() {
         let vol = volume(with_metadata_records(vec![blank_record(0, 0)], 5));
         let mut reader = MftReader::open(vol).unwrap();

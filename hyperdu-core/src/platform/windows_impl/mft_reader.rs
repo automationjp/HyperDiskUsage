@@ -270,8 +270,15 @@ impl<S: VolumeSource> MftReader<S> {
         };
         // Allocated MFT capacity can contain uninitialized slots. Only an
         // entirely zero slot is accepted without a valid FILE header/fixups.
-        if rec.iter().all(|byte| *byte == 0) {
-            return None;
+        if rec.first() == Some(&0) {
+            // Compare full blocks to avoid a branch per byte on empty slots.
+            // Even a single nonzero trailing byte still requires validation.
+            let mut blocks = rec.chunks_exact(64);
+            if blocks.all(|block| block == [0; 64])
+                && blocks.remainder().iter().all(|&byte| byte == 0)
+            {
+                return None;
+            }
         }
         if !apply_fixups(&mut rec, self.geometry.bytes_per_sector) {
             self.complete = false;
