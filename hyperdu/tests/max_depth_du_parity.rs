@@ -396,6 +396,34 @@ fn nested_operands_measure_from_the_leftmost_one() {
 }
 
 #[test]
+fn hiding_a_nested_operand_preserves_its_progress_count() {
+    let tmp = make_tree();
+    let cache = tempfile::tempdir().unwrap();
+    let run = |extra: &[&str]| {
+        let output = Command::new(bin_path())
+            .arg(tmp.path())
+            .arg(tmp.path().join("a"))
+            .args(["--compat", "gnu", "-b", "--progress"])
+            .args(extra)
+            .env("XDG_CACHE_HOME", cache.path())
+            .env("LOCALAPPDATA", cache.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let path = cache.path().join("hyperdu/progress-totals.json");
+        let recorded = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        (String::from_utf8(output.stdout).unwrap(), recorded)
+    };
+    let (full, count) = run(&[]);
+    let (limited, limited_count) = run(&["-d", "0"]);
+    assert_eq!(limited_count, count);
+    let expected = format!("555000\t{}", tmp.path().display());
+    assert!(full.lines().any(|line| line == expected));
+    assert_eq!(limited.lines().collect::<Vec<_>>(), [expected.as_str()]);
+}
+
+#[test]
 fn prune_depth_keeps_the_traversal_cut_and_its_truncated_totals() {
     let tmp = make_tree();
     let rows = du_rows(tmp.path(), &["--prune-depth", "1"]);
