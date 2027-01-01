@@ -1075,7 +1075,14 @@ fn prepare_options(root: &Path, opt: &Options, threads: usize) -> Arc<Options> {
     // needs the inode map. Leaving it unallocated made the dedupe silently do
     // nothing, so a tree with hardlinks reported more bytes than `du`.
     if !compiled.count_hardlinks && compiled.inode_cache.is_none() {
-        compiled.inode_cache = Some(Arc::new(DashMap::with_capacity(1024)));
+        // Unix checks the link count first. Most scans never insert a
+        // single inode, so allocate each shard's buckets on first use.
+        // Windows may need an identity for every file.
+        #[cfg(unix)]
+        let cache = DashMap::new();
+        #[cfg(not(unix))]
+        let cache = DashMap::with_capacity(1024);
+        compiled.inode_cache = Some(Arc::new(cache));
     }
     #[cfg(windows)]
     if !compiled.count_hardlinks || compiled.one_file_system {
@@ -1446,6 +1453,29 @@ mod tests {
         );
         assert!(follow.windows_root_volume.is_none());
         assert!(follow.visited_dirs.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inode_buckets_are_lazy_and_caller_supplied_maps_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let opt = Options {
+            count_hardlinks: false,
+            ..Default::default()
+        };
+        let prepared = prepare_options(dir.path(), &opt, 1);
+        let cache = prepared.inode_cache.as_ref().unwrap();
+        assert_eq!(cache.capacity(), 0);
+        assert!(!common_ops::hardlink_candidate(&prepared, 1));
+        assert!(common_ops::hardlink_candidate(&prepared, 2));
+        assert!(!common_ops::check_hardlink_duplicate(&prepared, 4, 17));
+        assert!(common_ops::check_hardlink_duplicate(&prepared, 4, 17));
+        assert!(!common_ops::check_hardlink_duplicate(&prepared, 5, 17));
+        assert!(common_ops::hardlink_candidate(&prepared, 0));
+        let reused = prepare_options(dir.path(), &prepared, 2);
+        assert!(Arc::ptr_eq(cache, reused.inode_cache.as_ref().unwrap()));
+        let fresh = prepare_options(dir.path(), &opt, 2);
+        assert!(fresh.inode_cache.as_ref().unwrap().is_empty());
     }
 
     #[test]
