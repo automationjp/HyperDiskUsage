@@ -1275,6 +1275,12 @@ pub fn scan_directory_with(
 
     let mut handles = Vec::with_capacity(threads);
     for (i, local) in workers.into_iter().enumerate() {
+        // The root is already pending. Every job publishes its children
+        // before finishing, so zero is terminal for this one-shot scan.
+        // Still join all workers already launched and merge their results.
+        if sched.is_finished() || options.cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let sched = sched.clone();
         let options = options.clone();
         let total_files = total_files.clone();
