@@ -11,6 +11,8 @@ use std::{
 
 use crate::scan::ExportSnapshot;
 
+const EXPORT_BUFFER_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Copy)]
 pub(super) enum Format {
     Json,
@@ -106,7 +108,7 @@ fn save(snapshot: ExportSnapshot, path: PathBuf, format: Format, cancel: &Atomic
 fn atomic_write(
     path: &Path,
     cancel: &AtomicBool,
-    write: impl FnOnce(&mut dyn Write) -> anyhow::Result<()>,
+    write: impl FnOnce(&mut BufWriter<&mut std::fs::File>) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
@@ -117,7 +119,8 @@ fn atomic_write(
         .unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     {
-        let mut writer = BufWriter::new(temporary.as_file_mut());
+        // Keep the concrete writer so serde_json's frequent small writes can inline.
+        let mut writer = BufWriter::with_capacity(EXPORT_BUFFER_BYTES, temporary.as_file_mut());
         write(&mut writer)?;
         writer.flush()?;
     }
@@ -213,11 +216,26 @@ mod tests {
                 false,
             ),
         ]));
+        // Cross buffer boundaries in both formats, with a partial final buffer.
+        model.apply(Update::Nodes(
+            (2..4096)
+                .map(|i| {
+                    (
+                        i,
+                        PathBuf::from(format!("root/フォルダ,{i}")),
+                        hyperdu_core::Stat::default(),
+                        false,
+                    )
+                })
+                .collect(),
+        ));
         let expected = model.rows();
         let mut expected_json = Vec::new();
         let mut expected_csv = Vec::new();
         hyperdu_core::report::write_json(&mut expected_json, &expected).unwrap();
         hyperdu_core::report::write_csv(&mut expected_csv, &expected).unwrap();
+        assert!(expected_json.len() > EXPORT_BUFFER_BYTES);
+        assert!(expected_csv.len() > EXPORT_BUFFER_BYTES);
         let json_snapshot = model.export_snapshot();
         let csv_snapshot = model.export_snapshot();
         model.apply(Update::Reset);
