@@ -52,6 +52,10 @@ const STATUS_NO_MORE_FILES: i32 = 0x8000_0006_u32 as i32;
 const STATUS_NO_SUCH_FILE: i32 = 0xC000_000F_u32 as i32;
 /// Size of the fixed part of `FILE_ID_FULL_DIR_INFORMATION` (up to `FileName`).
 const RECORD_HEADER_BYTES: usize = 80;
+/// Replies cut short at about 64 KiB were seen with a 128 KiB buffer, in 23 of
+/// 20,248 directories under `.cargo/registry`. What decides the cut is not
+/// understood: fresh directories fill the whole buffer.
+const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 /// Enumeration buffer size in u64 words, read from the environment once.
 fn buffer_words() -> usize {
@@ -66,6 +70,17 @@ fn buffer_words() -> usize {
             .clamp(4, 4096);
         kb * 1024 / 8
     })
+}
+
+/// Whether a first reply of `filled` bytes is taken to hold the whole directory.
+///
+/// The API contract does not promise this; it rests on how local NTFS behaves.
+/// A record is at most 590 bytes, yet half of the smallest full reply must be
+/// free: that leaves a wide margin for replies cut short, or shrunk by a filter
+/// driver that removes entries, and gives up little because directories that
+/// large are rare.
+fn first_reply_is_complete(filled: usize, buf_bytes: usize) -> bool {
+    filled <= buf_bytes.min(MAX_REPLY_BYTES) / 2
 }
 
 thread_local! {
@@ -148,6 +163,10 @@ fn enumerate(
     identity: Option<(u64, u64)>,
 ) -> Outcome {
     let opt = ctx.options;
+    // The final call that only answers "no more files" costs as much as a small
+    // listing. It is skippable while this directory is known to be on the local
+    // NTFS root volume; once `identity` was needed, that is no longer known.
+    let may_skip_last_call = opt.windows_root_ntfs && identity.is_none() && st.volume != 0;
     let mut first = true;
     loop {
         if opt.cancel.load(Ordering::Relaxed) {
@@ -180,6 +199,7 @@ fn enumerate(
             report_nt_status(opt, dctx.dir, "NtQueryDirectoryFile", code);
             return Outcome::Done;
         }
+        let is_first_reply = first;
         if first {
             // The info class works here, so this backend owns the directory.
             first = false;
@@ -198,6 +218,9 @@ fn enumerate(
                 stat_cur,
             )
         };
+        if is_first_reply && may_skip_last_call && first_reply_is_complete(filled, buf.len() * 8) {
+            return Outcome::Done;
+        }
     }
 }
 
@@ -254,5 +277,17 @@ mod tests {
         let base = &probe as *const _ as usize;
         let name = std::ptr::addr_of!(probe.FileName) as usize;
         assert_eq!(name - base, RECORD_HEADER_BYTES);
+    }
+
+    #[test]
+    fn a_complete_first_reply_always_leaves_room_for_another_record() {
+        const LARGEST_RECORD: usize = RECORD_HEADER_BYTES + 255 * 2;
+        // 4 KiB is the smallest buffer `buffer_words` allows.
+        for buf in [4 * 1024, 64 * 1024, 128 * 1024, 4096 * 1024] {
+            let reply = buf.min(MAX_REPLY_BYTES);
+            assert!(first_reply_is_complete(reply / 2, buf));
+            assert!(!first_reply_is_complete(reply / 2 + 1, buf));
+            assert!(reply / 2 >= LARGEST_RECORD);
+        }
     }
 }

@@ -43,6 +43,12 @@ pub fn volume_id(path: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether `path` lives on NTFS. SMB servers can claim to be NTFS too, so this
+/// says nothing about locality; pair it with `local_root_volume_for_reuse`.
+pub(crate) fn is_ntfs(path: &std::path::Path) -> bool {
+    entry::is_ntfs_by_path(&path::to_wide_for_open(path))
+}
+
 /// Only a resolved fixed-drive root can seed the no-follow volume shortcut.
 /// Remote/unknown roots retain per-directory identity queries (notably SMB DFS).
 pub(crate) fn local_root_volume_for_reuse(root: &std::path::Path) -> Option<u64> {
