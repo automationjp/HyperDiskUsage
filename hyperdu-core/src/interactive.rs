@@ -4,10 +4,11 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender},
+        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
         Arc,
     },
     thread::{Builder, JoinHandle},
+    time::Duration,
 };
 
 use anyhow::{anyhow, Result};
@@ -97,15 +98,30 @@ impl Pool {
         deferred: Option<Arc<DeferredDirs>>,
     ) -> Result<StatMap> {
         self.scheduler.push_high(start);
-        for worker in &self.workers {
+        let (lead, peers) = self.workers.split_first().expect("at least one worker");
+        lead.start
+            .send(deferred.clone())
+            .map_err(|_| anyhow!("scan worker panicked"))?;
+        // The root lists every child; use the full team immediately. Most
+        // individual children finish in less time than waking a large pool.
+        // Wait for a result, not a fixed sleep: a quick reply ends the phase.
+        // Small pools need little coordination. Limit this shortcut to
+        // Linux, where short receiver deadlines have been measured.
+        if cfg!(target_os = "linux") && deferred.is_none() && self.workers.len() >= 4 {
+            match lead.done.recv_timeout(Duration::from_micros(50)) {
+                Ok(part) => return self.completed(part),
+                Err(RecvTimeoutError::Disconnected) => return Err(anyhow!("scan worker panicked")),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        for worker in peers {
             worker
                 .start
                 .send(deferred.clone())
                 .map_err(|_| anyhow!("scan worker panicked"))?;
         }
-        // Receive once from every worker, including those that found no work.
-        // Even the last worker to wake must exit run_worker before the next
-        // phase is seeded, or it could consume jobs with the previous context.
+        // A reply racing the timeout still belongs to this phase. Drain one
+        // reply from every started worker before seeding another phase.
         let mut merged = StatMap::default();
         for worker in &self.workers {
             let part = worker
@@ -114,6 +130,10 @@ impl Pool {
                 .map_err(|_| anyhow!("scan worker panicked"))?;
             merge_into(&mut merged, part);
         }
+        self.completed(merged)
+    }
+
+    fn completed(&self, merged: StatMap) -> Result<StatMap> {
         if self.abort.load(Ordering::Relaxed) {
             return Err(anyhow!("scan worker panicked"));
         }
