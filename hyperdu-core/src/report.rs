@@ -56,16 +56,14 @@ pub fn write_csv_iter<'a>(
     writer: impl Write,
     rows: impl Iterator<Item = &'a (PathBuf, Stat)>,
 ) -> anyhow::Result<()> {
-    let mut writer = csv::Writer::from_writer(writer);
+    let mut writer = csv::WriterBuilder::new()
+        .has_headers(false)
+        .from_writer(writer);
     writer.write_record(["path", "logical", "physical", "files"])?;
     for (path, s) in rows {
         let path = spreadsheet_text(path.to_string_lossy());
-        writer.write_record([
-            path.as_ref(),
-            &s.logical.to_string(),
-            &s.physical.to_string(),
-            &s.files.to_string(),
-        ])?;
+        // Let csv format the integers directly, avoiding three Strings per row.
+        writer.serialize((path.as_ref(), s.logical, s.physical, s.files))?;
     }
     writer.flush()?;
     Ok(())
@@ -205,5 +203,35 @@ mod tests {
                 .unwrap();
             assert_eq!(&record[0], path);
         }
+    }
+
+    #[test]
+    fn csv_preserves_header_quoting_and_full_width_numbers_byte_for_byte() {
+        let mut output = Vec::new();
+        write_csv(&mut output, &[]).unwrap();
+        assert_eq!(output, b"path,logical,physical,files\n");
+
+        let rows = [
+            (PathBuf::from("ordinary"), Stat::default()),
+            (
+                PathBuf::from(" =日本語,\"name\"\nline"),
+                Stat {
+                    logical: u64::MAX,
+                    physical: 1 << 63,
+                    files: 42,
+                },
+            ),
+        ];
+        output.clear();
+        write_csv(&mut output, &rows).unwrap();
+        assert_eq!(
+            output,
+            concat!(
+                "path,logical,physical,files\n",
+                "ordinary,0,0,0\n",
+                "\"' =日本語,\"\"name\"\"\nline\",18446744073709551615,9223372036854775808,42\n"
+            )
+            .as_bytes()
+        );
     }
 }
