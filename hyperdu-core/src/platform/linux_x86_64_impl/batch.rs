@@ -6,14 +6,11 @@
 //! directory has shown itself to be large, its remaining regular files are cut
 //! into batches that any idle worker takes. Small directories never get here.
 use std::{
-    ffi::{CStr, OsStr},
-    os::unix::ffi::OsStrExt,
+    ffi::CStr,
     sync::{atomic::Ordering, Arc},
 };
 
 use crate::{
-    common_ops::{calculate_physical_size, check_hardlink_duplicate, update_file_stats},
-    error_handling::record_error,
     scheduler::{BatchFd, StatBatch},
     DirContext, ScanContext, Stat, StatMap,
 };
@@ -145,81 +142,20 @@ fn run(
 ) {
     let opt = ctx.options;
     let dir = dctx.dir;
-    let strict_accounting = matches!(
-        opt.compat_mode,
-        crate::CompatMode::GnuStrict | crate::CompatMode::PosixStrict
-    );
+    let query = super::strict::Query::new(opt);
     let mut counted = crate::platform::linux_helpers::FileCounter::new(opt);
-    for raw in names.split_inclusive(|&b| b == 0).take(count) {
+    let mut remaining = names;
+    for _ in 0..count {
         if opt.cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(name) = CStr::from_bytes_with_nul(raw) else {
-            continue;
+        // Pending stores one trailing NUL per name. Find the boundary and
+        // obtain the C string in a single pass, with no second validation.
+        let Ok(name) = CStr::from_bytes_until_nul(remaining) else {
+            break;
         };
-        let name_bytes = name.to_bytes();
-        if strict_accounting {
-            match super::strict::metadata(fd, name, opt.follow_links) {
-                // A regular-file hint can be stale by the time the batch runs.
-                // Match inline strict traversal, including interactive deferral.
-                Ok(m) if m.is_dir() => {
-                    if opt.prune_depth == 0 || dctx.depth < opt.prune_depth {
-                        ctx.enqueue_dir(dir.join(OsStr::from_bytes(name_bytes)), dctx.depth + 1);
-                    }
-                }
-                Ok(m) => {
-                    let duplicate = crate::common_ops::hardlink_candidate(opt, m.nlink)
-                        && check_hardlink_duplicate(opt, m.dev, m.ino);
-                    if !duplicate && m.logical >= opt.min_file_size {
-                        let physical = calculate_physical_size(opt, m.logical, m.blocks);
-                        update_file_stats(stat_cur, m.logical, physical);
-                        counted.record(name_bytes, m.logical, physical);
-                    }
-                }
-                Err(source) => {
-                    record_error(
-                        opt,
-                        &crate::error_handling::ScanError::IoError {
-                            path: dir.join(OsStr::from_bytes(name_bytes)),
-                            source,
-                        },
-                    );
-                }
-            }
-            continue;
-        }
-        // Same request as the inline path for a regular file.
-        // SAFETY: libc::statx is an integer-only output structure; zero is valid.
-        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-        let flags = (if opt.follow_links {
-            0
-        } else {
-            libc::AT_SYMLINK_NOFOLLOW
-        }) | libc::AT_NO_AUTOMOUNT
-            | libc::AT_STATX_DONT_SYNC;
-        let mut mask = libc::STATX_SIZE;
-        if opt.compute_physical {
-            mask |= libc::STATX_BLOCKS;
-        }
-        if !opt.count_hardlinks {
-            mask |= libc::STATX_INO | libc::STATX_NLINK;
-        }
-        // SAFETY: `name` is NUL-terminated and `stx` is writable.
-        if unsafe { libc::statx(fd, name.as_ptr(), flags, mask, &mut stx) } != 0 {
-            continue;
-        }
-        if crate::common_ops::hardlink_candidate(opt, stx.stx_nlink) {
-            let dev = ((stx.stx_dev_major as u64) << 32) | (stx.stx_dev_minor as u64);
-            if check_hardlink_duplicate(opt, dev, stx.stx_ino) {
-                continue;
-            }
-        }
-        let logical = stx.stx_size;
-        if logical >= opt.min_file_size {
-            let physical = calculate_physical_size(opt, logical, stx.stx_blocks);
-            update_file_stats(stat_cur, logical, physical);
-            counted.record(name_bytes, logical, physical);
-        }
+        remaining = &remaining[name.to_bytes_with_nul().len()..];
+        super::account_entry(ctx, dctx, fd, &query, name, stat_cur, &mut counted);
     }
     counted.flush(ctx, opt, dir);
 }
@@ -282,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_batch_observes_directory_replacement_depth_and_cancellation() {
+    fn batch_observes_directory_replacement_depth_and_cancellation() {
         let dir = tempfile::tempdir().unwrap();
         let fd = fs::File::open(dir.path()).unwrap();
         fs::create_dir(dir.path().join("moved")).unwrap();
@@ -294,15 +230,66 @@ mod tests {
             names: b"moved\0data\0".to_vec(),
             count: 2,
         };
-        for (depth, cancelled, expect_dir) in
-            [(0, false, true), (1, false, false), (0, true, false)]
-        {
+        for compat_mode in [CompatMode::GnuStrict, CompatMode::HyperDU] {
+            for (depth, cancelled, expect_dir) in
+                [(0, false, true), (1, false, false), (0, true, false)]
+            {
+                let options = Options {
+                    compat_mode,
+                    prune_depth: 1,
+                    ..Options::default()
+                };
+                options.cancel.store(cancelled, Ordering::Relaxed);
+                let workers = Scheduler::make_workers(2);
+                let sched = Scheduler::new(&workers);
+                let ctx = ScanContext {
+                    options: &options,
+                    sched: &sched,
+                    local: &workers[0],
+                    total_files: &AtomicU64::new(0),
+                    deferred: None,
+                    unit: None,
+                };
+                let dctx = DirContext {
+                    dir: dir.path(),
+                    depth,
+                    resume: None,
+                    batch: Some(&batch),
+                };
+                let mut stat = Stat::default();
+                run(
+                    &ctx,
+                    &dctx,
+                    fd.as_raw_fd(),
+                    &batch.names,
+                    batch.count,
+                    &mut stat,
+                );
+                assert_eq!(stat.files, u64::from(!cancelled));
+                assert_eq!(stat.logical, if cancelled { 0 } else { 3 });
+                let job = workers[0].pop();
+                assert_eq!(job.is_some(), expect_dir);
+                if let Some(job) = job {
+                    assert_eq!(job.dir, dir.path().join("moved"));
+                    assert_eq!(job.depth, 1);
+                    sched.finish_job();
+                }
+                assert!(sched.is_finished());
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_batched_file_marks_the_scan_incomplete_but_keeps_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fd = fs::File::open(dir.path()).unwrap();
+        fs::write(dir.path().join("data"), b"abc").unwrap();
+        fs::write(dir.path().join("other"), b"abcd").unwrap();
+        for compat_mode in [CompatMode::HyperDU, CompatMode::GnuStrict] {
             let options = Options {
-                compat_mode: CompatMode::GnuStrict,
-                prune_depth: 1,
+                compat_mode,
                 ..Options::default()
             };
-            options.cancel.store(cancelled, Ordering::Relaxed);
             let workers = Scheduler::make_workers(2);
             let sched = Scheduler::new(&workers);
             let ctx = ScanContext {
@@ -315,31 +302,24 @@ mod tests {
             };
             let dctx = DirContext {
                 dir: dir.path(),
-                depth,
+                depth: 0,
                 resume: None,
-                batch: Some(&batch),
+                batch: None,
             };
             let mut stat = Stat::default();
             run(
                 &ctx,
                 &dctx,
                 fd.as_raw_fd(),
-                &batch.names,
-                batch.count,
+                b"data\0gone\0other\0",
+                3,
                 &mut stat,
             );
-            assert_eq!(stat.files, u64::from(!cancelled));
-            assert_eq!(stat.logical, if cancelled { 0 } else { 3 });
-            let job = workers[0].pop();
-            assert_eq!(job.is_some(), expect_dir);
-            if let Some(job) = job {
-                assert_eq!(job.dir, dir.path().join("moved"));
-                assert_eq!(job.depth, 1);
-                sched.finish_job();
-            }
-            assert!(sched.is_finished());
+            assert_eq!((stat.files, stat.logical), (2, 7));
+            assert_eq!(options.error_count.load(Ordering::Relaxed), 1);
         }
     }
+
     #[test]
     fn bounded_queue_executes_excess_names_inline_and_resumes_sharing() {
         let dir = tempfile::tempdir().unwrap();

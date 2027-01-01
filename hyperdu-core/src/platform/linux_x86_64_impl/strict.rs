@@ -1,4 +1,4 @@
-//! Exact metadata required by the glibc strict accounting path.
+//! Metadata required for exact sizes on glibc, including strict accounting.
 use std::{ffi::CStr, io};
 
 const REQUIRED: u32 = libc::STATX_TYPE
@@ -21,22 +21,55 @@ impl Metadata {
     pub fn is_dir(&self) -> bool {
         self.mode & libc::S_IFMT == libc::S_IFDIR
     }
+
+    pub fn is_file(&self) -> bool {
+        self.mode & libc::S_IFMT == libc::S_IFREG
+    }
 }
 
-pub(super) fn metadata(fd: libc::c_int, name: &CStr, follow_links: bool) -> io::Result<Metadata> {
-    // SAFETY: libc::statx is a C integer-only output structure; zero is valid.
-    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    let flags = flags(follow_links);
-    // Strict accounting requests synchronized metadata and verifies every field
-    // it consumes. A successful syscall alone does not guarantee those fields.
-    // SAFETY: CStr supplies a live NUL-terminated name, and stx is writable.
-    let rc = unsafe { libc::statx(fd, name.as_ptr(), flags, REQUIRED, &mut stx) };
-    let result = if rc == 0 {
-        Ok(stx)
-    } else {
-        Err(io::Error::last_os_error())
-    };
-    statx_or_fstatat(fd, name, follow_links, result)
+/// Construct once per directory or batch. The fast path keeps non-syncing
+/// statx, but it must still verify every field it consumes. Even a DT_REG
+/// hint can be stale by the time its name reaches another worker.
+pub(super) struct Query {
+    pub strict: bool,
+    mask: u32,
+    flags: libc::c_int,
+}
+
+impl Query {
+    pub fn new(opt: &crate::Options) -> Self {
+        let strict = matches!(
+            opt.compat_mode,
+            crate::CompatMode::GnuStrict | crate::CompatMode::PosixStrict
+        );
+        let mut mask = libc::STATX_TYPE | libc::STATX_SIZE;
+        let mut flags = flags(opt.follow_links);
+        if strict {
+            mask = REQUIRED;
+        } else {
+            flags |= libc::AT_STATX_DONT_SYNC;
+            if opt.compute_physical {
+                mask |= libc::STATX_BLOCKS;
+            }
+            if !opt.count_hardlinks {
+                mask |= libc::STATX_INO | libc::STATX_NLINK;
+            }
+        }
+        Self {
+            strict,
+            mask,
+            flags,
+        }
+    }
+
+    #[inline]
+    pub fn metadata(&self, fd: libc::c_int, name: &CStr) -> io::Result<Metadata> {
+        // SAFETY: statx contains only integers. The descriptor belongs to
+        // this directory and name is a live, NUL-terminated entry.
+        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statx(fd, name.as_ptr(), self.flags, self.mask, &mut stx) };
+        statx_or_fstatat(fd, name, self.flags, self.mask, (rc == 0).then_some(&stx))
+    }
 }
 
 fn flags(follow_links: bool) -> libc::c_int {
@@ -51,11 +84,12 @@ fn flags(follow_links: bool) -> libc::c_int {
 fn statx_or_fstatat(
     fd: libc::c_int,
     name: &CStr,
-    follow_links: bool,
-    result: io::Result<libc::statx>,
+    flags: libc::c_int,
+    required: u32,
+    result: Option<&libc::statx>,
 ) -> io::Result<Metadata> {
-    if let Ok(stx) = result {
-        if stx.stx_mask & REQUIRED == REQUIRED {
+    if let Some(stx) = result {
+        if stx.stx_mask & required == required {
             return Ok(Metadata {
                 logical: stx.stx_size,
                 blocks: stx.stx_blocks,
@@ -71,7 +105,15 @@ fn statx_or_fstatat(
     // SAFETY: libc::stat is a C integer-only output structure; zero is valid.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: CStr supplies a live NUL-terminated name, and st is writable.
-    if unsafe { libc::fstatat(fd, name.as_ptr(), &mut st, flags(follow_links)) } != 0 {
+    if unsafe {
+        libc::fstatat(
+            fd,
+            name.as_ptr(),
+            &mut st,
+            flags & !libc::AT_STATX_DONT_SYNC,
+        )
+    } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(Metadata {
@@ -91,6 +133,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normal_query_falls_back_only_for_fields_used_by_this_scan() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let fd = fs::File::open(dir.path()).unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"data").unwrap();
+        let opt = crate::Options {
+            count_hardlinks: true,
+            compute_physical: false,
+            ..crate::Options::default()
+        };
+        let logical = Query::new(&opt);
+        assert_eq!(logical.mask, libc::STATX_TYPE | libc::STATX_SIZE);
+        assert_ne!(logical.flags & libc::AT_STATX_DONT_SYNC, 0);
+        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+        stx.stx_mode = libc::S_IFREG as u16;
+        stx.stx_mask = logical.mask;
+        stx.stx_size = 123;
+        let read = |q: &Query, result| {
+            statx_or_fstatat(fd.as_raw_fd(), c"file", q.flags, q.mask, result).unwrap()
+        };
+        assert_eq!(read(&logical, Some(&stx)).logical, 123);
+        assert_eq!(read(&logical, None).logical, 4);
+        for (compute_physical, count_hardlinks) in [(true, true), (false, false)] {
+            let q = Query::new(&crate::Options {
+                compute_physical,
+                count_hardlinks,
+                ..opt.clone()
+            });
+            assert_eq!(read(&q, Some(&stx)).logical, 4);
+        }
+        let strict = Query::new(&crate::Options {
+            compat_mode: crate::CompatMode::GnuStrict,
+            ..opt
+        });
+        assert_eq!(strict.mask, REQUIRED);
+        assert_eq!(strict.flags & libc::AT_STATX_DONT_SYNC, 0);
+    }
+
+    #[test]
     fn complete_statx_preserves_zero_blocks_without_fallback() {
         let mut stx: libc::statx = unsafe { std::mem::zeroed() };
         stx.stx_mask = REQUIRED;
@@ -101,7 +183,7 @@ mod tests {
         stx.stx_dev_major = 8;
         stx.stx_dev_minor = 1;
         let name = CString::new("unused").unwrap();
-        let md = statx_or_fstatat(-1, &name, false, Ok(stx)).unwrap();
+        let md = statx_or_fstatat(-1, &name, flags(false), REQUIRED, Some(&stx)).unwrap();
         assert_eq!(
             (md.logical, md.blocks, md.ino, md.nlink),
             (8 * 1024 * 1024, 0, 23, 2)
@@ -143,12 +225,10 @@ mod tests {
                 ] {
                     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
                     stx.stx_mask = REQUIRED & !missing;
-                    let result = if missing == 0 {
-                        Err(io::Error::from_raw_os_error(libc::ENOSYS))
-                    } else {
-                        Ok(stx)
-                    };
-                    let md = statx_or_fstatat(libc::AT_FDCWD, &name, follow, result).unwrap();
+                    let result = (missing != 0).then_some(&stx);
+                    let md =
+                        statx_or_fstatat(libc::AT_FDCWD, &name, flags(follow), REQUIRED, result)
+                            .unwrap();
                     assert_eq!(
                         (md.logical, md.blocks, md.ino, md.nlink),
                         (
@@ -175,11 +255,10 @@ mod tests {
         let link = fixture.path().join("dangling");
         symlink("absent", &link).unwrap();
         let name = CString::new(link.as_os_str().as_bytes()).unwrap();
-        let missing_statx = || Err(io::Error::from_raw_os_error(libc::ENOSYS));
-        let md = statx_or_fstatat(libc::AT_FDCWD, &name, false, missing_statx()).unwrap();
+        let md = statx_or_fstatat(libc::AT_FDCWD, &name, flags(false), REQUIRED, None).unwrap();
         assert_eq!(md.mode & libc::S_IFMT, libc::S_IFLNK);
         assert_eq!(md.logical, 6);
-        let error = statx_or_fstatat(libc::AT_FDCWD, &name, true, missing_statx())
+        let error = statx_or_fstatat(libc::AT_FDCWD, &name, flags(true), REQUIRED, None)
             .err()
             .unwrap();
         assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
