@@ -356,7 +356,8 @@ impl Index {
                 "index format version {version}, expected {FORMAT_VERSION}"
             )));
         }
-        let count = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+        let count = usize::try_from(u64::from_le_bytes(bytes[12..20].try_into().unwrap()))
+            .map_err(|_| bad("entry count overflows"))?;
 
         let want = 20usize
             .checked_add(
@@ -373,6 +374,9 @@ impl Index {
         }
 
         let mut ix = Index::new();
+        // Reserve only after the checked byte length matches the whole file.
+        ix.entries.reserve(count);
+        ix.parents.reserve(count.saturating_sub(1));
         let mut max_generation = 0u64;
         let mut pos = 20usize;
         for _ in 0..count {
@@ -410,6 +414,7 @@ impl Index {
             }
             pos += ENTRY_BYTES + 16;
         }
+        drop(bytes);
         // Continue numbering above anything already stored, so an update after
         // a reload cannot reuse a generation.
         ix.generation = max_generation;
@@ -420,41 +425,56 @@ impl Index {
     fn validate_loaded(&self) -> std::io::Result<()> {
         let bad =
             || std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent index tree");
-        let mut pending: HashMap<DirKey, usize> = self.entries.keys().map(|&k| (k, 0)).collect();
-        let mut totals: HashMap<DirKey, (u64, u64)> = self
-            .entries
-            .iter()
-            .map(|(&k, e)| (k, (e.own_bytes, e.own_files)))
-            .collect();
+        // Only internal nodes need scratch space. A completed child can walk
+        // straight up the tree until it encounters an unfinished sibling.
+        #[derive(Default)]
+        struct Pending {
+            children: usize,
+            bytes: u64,
+            files: u64,
+        }
+        let mut pending = HashMap::<DirKey, Pending>::default();
         for (&child, &parent) in &self.parents {
             if child == parent || !self.entries.contains_key(&child) {
                 return Err(bad());
             }
-            *pending.get_mut(&parent).ok_or_else(bad)? += 1;
+            pending.entry(parent).or_default().children += 1;
         }
-        let mut leaves: Vec<_> = pending
-            .iter()
-            .filter_map(|(&k, &n)| (n == 0).then_some(k))
-            .collect();
+
         let mut visited = 0;
-        while let Some(key) = leaves.pop() {
-            visited += 1;
-            let total = totals[&key];
-            let entry = &self.entries[&key];
-            if total != (entry.subtree_bytes, entry.subtree_files) {
-                return Err(bad());
+        for (&leaf, entry) in &self.entries {
+            // Keep completed nodes in the table: they must not become new
+            // leaves if iteration reaches them after their last child.
+            if pending.contains_key(&leaf) {
+                continue;
             }
-            if let Some(parent) = self.parents.get(&key) {
-                let p = totals.get_mut(parent).ok_or_else(bad)?;
-                p.0 = p.0.checked_add(total.0).ok_or_else(bad)?;
-                p.1 = p.1.checked_add(total.1).ok_or_else(bad)?;
-                let count = pending.get_mut(parent).ok_or_else(bad)?;
-                *count -= 1;
-                if *count == 0 {
-                    leaves.push(*parent);
+            let mut key = leaf;
+            let mut entry = entry;
+            let mut bytes = entry.own_bytes;
+            let mut files = entry.own_files;
+            loop {
+                if (bytes, files) != (entry.subtree_bytes, entry.subtree_files) {
+                    return Err(bad());
                 }
+                visited += 1;
+                let Some(&parent) = self.parents.get(&key) else {
+                    break;
+                };
+                let p = pending.get_mut(&parent).ok_or_else(bad)?;
+                p.bytes = p.bytes.checked_add(bytes).ok_or_else(bad)?;
+                p.files = p.files.checked_add(files).ok_or_else(bad)?;
+                p.children -= 1;
+                if p.children != 0 {
+                    break;
+                }
+                key = parent;
+                entry = self.entries.get(&key).ok_or_else(bad)?;
+                bytes = p.bytes.checked_add(entry.own_bytes).ok_or_else(bad)?;
+                files = p.files.checked_add(entry.own_files).ok_or_else(bad)?;
             }
         }
+        // A cycle, including a zero-byte cycle with valid local totals,
+        // cannot finish all its children.
         if visited != self.entries.len() {
             return Err(bad());
         }
@@ -689,6 +709,69 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("index.bin");
         (dir, path)
+    }
+
+    #[test]
+    fn validation_walks_a_deep_branch_once_and_accepts_multiple_roots() {
+        let mut index = Index::new();
+        let last = 4096;
+        for i in 1..=last {
+            let value = index.entries.entry((2, i)).or_default();
+            value.own_files = 1;
+            value.subtree_files = last + 1 - i;
+            if i > 1 {
+                index.parents.insert((2, i), (2, i - 1));
+            }
+        }
+        index.entries.insert(ROOT, DirEntry::default());
+        index.validate_loaded().unwrap();
+        index.entries.get_mut(&(2, last / 2)).unwrap().subtree_files -= 1;
+        assert!(index.validate_loaded().is_err());
+    }
+
+    #[test]
+    fn validation_rejects_cycles_even_with_zero_totals_and_a_feeder_leaf() {
+        let mut index = tree();
+        index.entries.entry(B).or_default();
+        index.entries.entry(C).or_default();
+        index.validate_loaded().unwrap();
+        index.parents.insert(A, B);
+        index.parents.insert(C, A);
+        assert!(index.validate_loaded().is_err());
+        index.parents.insert(A, A);
+        assert!(index.validate_loaded().is_err());
+        index.parents.insert(A, (2, 1));
+        assert!(index.validate_loaded().is_err());
+        index.parents.insert(A, ROOT);
+        index.parents.insert((2, 1), ROOT);
+        assert!(index.validate_loaded().is_err());
+    }
+
+    #[test]
+    fn validation_rejects_overflow_in_children_and_parent_charges() {
+        for bytes in [false, true] {
+            for second in [A, ROOT] {
+                let mut index = Index::new();
+                index.link(A, ROOT);
+                index.link(B, ROOT);
+                index.entries.entry(A).or_default();
+                for (key, charge) in [(B, u64::MAX), (second, 1)] {
+                    let e = index.entries.entry(key).or_default();
+                    if bytes {
+                        e.own_bytes = charge;
+                        e.subtree_bytes = charge;
+                    } else {
+                        e.own_files = charge;
+                        e.subtree_files = charge;
+                    }
+                }
+                // A wrapping sum would match these incorrect zero totals.
+                let root = index.entries.entry(ROOT).or_default();
+                root.subtree_bytes = 0;
+                root.subtree_files = 0;
+                assert!(index.validate_loaded().is_err());
+            }
+        }
     }
 
     #[test]
