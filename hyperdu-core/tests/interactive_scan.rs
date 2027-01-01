@@ -272,3 +272,122 @@ fn cancellation_from_batch_result_has_no_false_completion() {
     .unwrap();
     assert_eq!(events, ["batch", "cancelled"]);
 }
+
+#[test]
+fn interactive_reuses_workers_across_ordered_children_and_joins_before_finish() {
+    use std::{collections::HashMap, sync::Mutex, thread};
+
+    // A weak reference to a worker-owned value expires on thread exit.
+    thread_local! {
+        static ALIVE: Arc<()> = Arc::new(());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("root.bin"), b"root").unwrap();
+    let children: Vec<_> = (0..16).map(|i| root.join(format!("{i:02}"))).collect();
+    for child in children.iter().rev() {
+        std::fs::create_dir(child).unwrap();
+        std::fs::write(child.join("leaf.bin"), b"child").unwrap();
+    }
+
+    for threads in [1, 4] {
+        let observed = Arc::new(Mutex::new(HashMap::new()));
+        let ids = observed.clone();
+        let opt = Options {
+            threads,
+            progress_every: 1,
+            progress_callback: Some(Arc::new(move |_| {
+                let token = ALIVE.with(Arc::downgrade);
+                ids.lock().unwrap().insert(thread::current().id(), token);
+            })),
+            ..Options::default()
+        };
+        let mut next = 0;
+        let mut finished = false;
+        scan_directory_mode(root, &opt, ScanMode::Interactive, |event| match event {
+            ScanEvent::RootListed {
+                directories,
+                direct_files,
+                ..
+            } => {
+                assert_eq!(directories, children);
+                assert_eq!((direct_files.files, direct_files.logical), (1, 4));
+            }
+            ScanEvent::ChildCompleted { root, map } => {
+                assert_eq!(root, children[next]);
+                assert_eq!(map.len(), 1);
+                assert_eq!((map[&root].files, map[&root].logical), (1, 5));
+                next += 1;
+            }
+            ScanEvent::Finished => {
+                assert_eq!(next, children.len());
+                let ids = observed.lock().unwrap();
+                assert!((1..=threads).contains(&ids.len()), "workers: {ids:?}");
+                assert!(ids.values().all(|token| token.upgrade().is_none()));
+                finished = true;
+            }
+            _ => panic!("unexpected event"),
+        })
+        .unwrap();
+        assert!(finished);
+    }
+}
+
+#[test]
+fn cancellation_after_first_child_does_not_start_the_next_phase() {
+    let dir = fixture();
+    let opt = Options {
+        threads: 4,
+        ..Options::default()
+    };
+    let mut events = Vec::new();
+    scan_directory_mode(
+        dir.path(),
+        &opt,
+        ScanMode::Interactive,
+        |event| match event {
+            ScanEvent::RootListed { .. } => events.push("root"),
+            ScanEvent::ChildCompleted { root, .. } => {
+                assert_eq!(root, dir.path().join("a"));
+                events.push("child");
+                opt.cancel.store(true, Ordering::Relaxed);
+            }
+            ScanEvent::Cancelled => events.push("cancelled"),
+            _ => panic!("unexpected event"),
+        },
+    )
+    .unwrap();
+    assert_eq!(events, ["root", "child", "cancelled"]);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", panic = "unwind"))]
+#[test]
+fn panicking_error_reporter_stops_peers_and_rejects_the_incomplete_child() {
+    // Linux reports open failure for a directory removed after RootListed. A
+    // second panic, in run_worker's panic reporter, exits the worker entirely.
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("gone");
+    std::fs::create_dir(&child).unwrap();
+    for panic_twice in [false, true] {
+        let panicked = AtomicBool::new(false);
+        let opt = Options {
+            threads: 4,
+            error_report: Some(Arc::new(move |_| {
+                if !panicked.swap(true, Ordering::Relaxed) || panic_twice {
+                    panic!("test error callback");
+                }
+            })),
+            ..Options::default()
+        };
+        let mut listed = false;
+        let result = scan_directory_mode(dir.path(), &opt, ScanMode::Interactive, |event| {
+            assert!(matches!(event, ScanEvent::RootListed { .. }));
+            listed = true;
+            std::fs::remove_dir(&child).unwrap();
+        });
+        assert!(listed);
+        assert!(result.unwrap_err().to_string().contains("worker panicked"));
+        assert!(!opt.cancel.load(Ordering::Relaxed));
+        std::fs::create_dir(&child).unwrap();
+    }
+}
