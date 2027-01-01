@@ -89,3 +89,51 @@ fn csv_export_keeps_the_rows_below_the_top_limit() {
         .count();
     assert_eq!(ranked, 2, "{stdout}");
 }
+
+#[test]
+fn top_zero_skips_ranking_but_preserves_whole_totals_and_depth_limited_exports() {
+    let scan = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let roots = [scan.path().join("first"), scan.path().join("second")];
+    for root in &roots {
+        fs::create_dir_all(root.join("child/deep")).unwrap();
+        fs::write(root.join("child/deep/data"), b"abc").unwrap();
+    }
+    for n in [1, 2] {
+        for export in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hyperdu"));
+            cmd.args(&roots[..n])
+                .args(["--top", "0", "--max-depth", "1"])
+                .current_dir(out.path());
+            if export {
+                cmd.arg("--verbose");
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let total = stdout
+                .lines()
+                .find(|s| s.contains("Total: files="))
+                .unwrap();
+            assert!(total.contains(&format!("files={n} |")), "{stdout}");
+            assert!(total.ends_with(&format!("dirs={}", n * 3)), "{stdout}");
+            assert!(
+                !stdout.lines().any(|s| s.trim_start().starts_with("1.")),
+                "{stdout}"
+            );
+            if export {
+                let data = fs::read(out.path().join("hyperdu-report.json")).unwrap();
+                let rows: Vec<serde_json::Value> = serde_json::from_slice(&data).unwrap();
+                assert_eq!(rows.len(), n * 2);
+                assert!(rows
+                    .iter()
+                    .all(|row| row["files"] == 1 && row["logical"] == 3));
+                assert!(rows
+                    .iter()
+                    .all(|row| !Path::new(row["path"].as_str().unwrap()).ends_with("deep")));
+                let csv = fs::read_to_string(out.path().join("hyperdu-report.csv")).unwrap();
+                assert_eq!(csv.lines().count(), n * 2 + 1);
+            }
+        }
+    }
+}
