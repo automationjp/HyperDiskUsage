@@ -3,3 +3,10 @@
 # If you want to share a target dir across repos, you can set `CARGO_TARGET_DIR`
 # in the environment or restore a `target-dir = "/absolute/path"` here.
 # target-dir = "/home/syska/.hyperdu-target"
+
+# Link with the LLD that ships in every MSVC toolchain instead of link.exe. It
+# roughly halves an incremental `cargo test --no-run` after a core change,
+# where linking ~25 debug test binaries dominates. Linux already defaults to
+# rust-lld on x86_64-unknown-linux-gnu.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
