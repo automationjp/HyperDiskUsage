@@ -2,7 +2,7 @@
 //! database writes and no watcher claim: a snapshot is always stale.
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -49,7 +49,7 @@ impl Index {
             if options.cancel.load(Ordering::Relaxed) {
                 bail!("snapshot cancelled");
             }
-            if !path.starts_with(&root) {
+            if !inside_snapshot_root(&path, &root) {
                 bail!("scan escaped snapshot root");
             }
             let key = directory_key(&path)?;
@@ -70,9 +70,10 @@ impl Index {
             {
                 bail!("directory identity alias; use separate roots for bind mounts");
             }
-            identities.insert(path, key);
+            // Hash the original bytes without reparsing components.
+            identities.insert(path.into_os_string(), key);
         }
-        if identities.get(&root) != Some(&before) {
+        if identities.get(root.as_os_str()) != Some(&before) {
             bail!("root missing from scan");
         }
         // The root is present and has no parent. The scan map has now been
@@ -82,9 +83,9 @@ impl Index {
             if path == &root {
                 continue;
             }
-            let parent = path
+            let parent = Path::new(path)
                 .parent()
-                .and_then(|p| identities.get(p))
+                .and_then(|p| identities.get(p.as_os_str()))
                 .context("missing snapshot parent")?;
             let child = index.entries[&key];
             let entry = index
@@ -106,6 +107,17 @@ impl Index {
         index.validate_loaded()?;
         Ok((before, index))
     }
+}
+
+// The Linux walker appends names to one canonical absolute root. Check
+// its exact bytes at a component boundary without decoding the prefix on
+// every row. Only the filesystem root already ends with a separator.
+fn inside_snapshot_root(path: &Path, root: &Path) -> bool {
+    let root = root.as_os_str().as_bytes();
+    path.as_os_str()
+        .as_bytes()
+        .strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/") || root == b"/")
 }
 
 /// Stable directory identity within a mounted filesystem. Does not follow a
@@ -166,6 +178,48 @@ mod tests {
             assert_eq!((entry.own_bytes, entry.own_files), own);
             assert_eq!((entry.subtree_bytes, entry.subtree_files), subtree);
             assert_eq!(entry.state, Freshness::Stale);
+        }
+    }
+
+    #[test]
+    fn canonical_root_prefix_must_end_at_a_component_boundary() {
+        for root in ["/", "/work/a"] {
+            let root = Path::new(root);
+            for path in [
+                "/",
+                "/work/a",
+                "/work/a/b",
+                "/work/abc",
+                "/work/b",
+                "relative",
+            ] {
+                let path = Path::new(path);
+                assert_eq!(inside_snapshot_root(path, root), path.starts_with(root));
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_root_and_non_utf8_siblings_retain_distinct_parent_links() {
+        use std::ffi::OsStr;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let a = root.join(OsStr::from_bytes(b"dir-\xfe"));
+        let b = root.join(OsStr::from_bytes(b"dir-\xff"));
+        for parent in [&a, &b] {
+            fs::create_dir_all(parent.join("leaf")).unwrap();
+        }
+        let (root_key, index) =
+            Index::scan_snapshot(&root.join("."), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(index.len(), 5);
+        for parent in [&a, &b] {
+            let key = directory_key(parent).unwrap();
+            assert_eq!(index.parent_of(key), Some(root_key));
+            assert_eq!(
+                index.parent_of(directory_key(&parent.join("leaf")).unwrap()),
+                Some(key)
+            );
         }
     }
 }
