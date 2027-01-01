@@ -9,7 +9,7 @@ mod macos_impl;
 #[cfg(all(
     unix,
     not(target_os = "macos"),
-    not(all(target_os = "linux", target_arch = "x86_64"))
+    any(test, not(all(target_os = "linux", target_arch = "x86_64")))
 ))]
 mod unix_fallback_impl;
 #[cfg(windows)]
