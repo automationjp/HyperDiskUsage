@@ -14,7 +14,7 @@ use std::{
     time::SystemTime,
 };
 
-use crate::{scan_directory, Options};
+use crate::{scan_directory_total, Options};
 
 /// A directory of regenerable output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,9 +234,9 @@ fn classify(path: &Path, name: &str) -> Option<Kind> {
 }
 
 fn scan_size(path: &Path) -> Option<(u64, u64)> {
-    let stats = scan_directory(path, &Options::default()).ok()?;
-    let root = stats.get(path)?;
-    Some((root.physical, root.files))
+    scan_directory_total(path, &Options::default())
+        .ok()?
+        .map(|root| (root.physical, root.files))
 }
 
 fn measure(
@@ -472,6 +472,21 @@ mod tests {
         let dir = tree(&["Cargo.toml", "target/a.o", "target/b.o", "target/sub/c.o"]);
         let found = find(dir.path(), 0, None, 0);
         assert_eq!(found[0].files, 3);
+    }
+
+    #[test]
+    fn candidate_size_matches_full_scan_for_nested_links_and_empty_directories() {
+        let dir = tree(&[".cargo-target/debug/deps/", ".cargo-target/info", ".venv/"]);
+        let target = dir.path().join(".cargo-target");
+        let object = target.join("debug/deps/lib.o");
+        fs::write(&object, [1; 8193]).unwrap();
+        fs::hard_link(&object, target.join("debug/lib.o")).unwrap();
+
+        for path in [target, dir.path().join(".venv")] {
+            let root = crate::scan_directory(&path, &Options::default()).unwrap()[&path];
+            assert_eq!(scan_size(&path), Some((root.physical, root.files)));
+        }
+        assert_eq!(scan_size(&dir.path().join("missing")), None);
     }
 
     #[test]
