@@ -121,10 +121,17 @@ impl Index {
         let d_bytes = own_bytes as i128 - entry.own_bytes as i128;
         let d_files = own_files as i128 - entry.own_files as i128;
 
+        // With no descendant charges, a replacement needs no signed
+        // accumulator or clamping. This includes newly measured entries.
+        if entry.subtree_bytes == entry.own_bytes && entry.subtree_files == entry.own_files {
+            entry.subtree_bytes = own_bytes;
+            entry.subtree_files = own_files;
+        } else {
+            entry.subtree_bytes = apply_delta(entry.subtree_bytes, d_bytes);
+            entry.subtree_files = apply_delta(entry.subtree_files, d_files);
+        }
         entry.own_bytes = own_bytes;
         entry.own_files = own_files;
-        entry.subtree_bytes = apply_delta(entry.subtree_bytes, d_bytes);
-        entry.subtree_files = apply_delta(entry.subtree_files, d_files);
         entry.generation = gen;
         // Measuring own files cannot recover changes lost in descendants. A
         // stale subtree is restored only by rebuilding it, not by one delta.
@@ -132,7 +139,7 @@ impl Index {
             entry.state = Freshness::Fresh;
         }
 
-        self.propagate(key, d_bytes, d_files, gen);
+        self.propagate(key, d_bytes, d_files);
     }
 
     /// Attach `child` under `parent`, moving the child's subtree totals with it.
@@ -141,7 +148,8 @@ impl Index {
     /// different parent. A rename must not lose the subtree's bytes, and must
     /// not leave them counted under the old parent.
     pub fn link(&mut self, child: DirKey, parent: DirKey) {
-        if self.parents.get(&child) == Some(&parent) {
+        let old_parent = self.parents.get(&child).copied();
+        if old_parent == Some(parent) {
             return;
         }
         let (bytes, files) = match self.entries.get(&child) {
@@ -150,16 +158,15 @@ impl Index {
         };
 
         self.generation = self.generation.saturating_add(1);
-        let gen = self.generation;
 
         // Take the subtree away from the old parent before giving it to the new
         // one, or the bytes exist in two places at once.
-        if let Some(old) = self.parents.get(&child).copied() {
-            self.propagate_from(old, -bytes, -files, gen);
+        if let Some(old) = old_parent {
+            self.propagate_from(child, old, -bytes, -files, false);
         }
         self.parents.insert(child, parent);
         self.entries.entry(parent).or_default();
-        self.propagate(child, bytes, files, gen);
+        self.propagate_from(child, parent, bytes, files, old_parent.is_some());
         if self.entries.get(&child).map(|e| e.state) != Some(Freshness::Fresh) {
             self.invalidate_ancestors(child);
         }
@@ -171,10 +178,9 @@ impl Index {
             return;
         };
         self.generation = self.generation.saturating_add(1);
-        let gen = self.generation;
         let bytes = entry.subtree_bytes as i128;
         let files = entry.subtree_files as i128;
-        self.propagate(key, -bytes, -files, gen);
+        self.propagate(key, -bytes, -files);
         self.parents.remove(&key);
     }
 
@@ -256,40 +262,62 @@ impl Index {
     }
 
     /// Add a delta to every ancestor of `from`, excluding `from` itself.
-    fn propagate(&mut self, from: DirKey, d_bytes: i128, d_files: i128, gen: u64) {
-        let Some(parent) = self.parents.get(&from).copied() else {
-            return;
-        };
-        // A directory that is its own parent has no ancestors. Propagating
-        // would add the delta to the entry a second time, doubling it.
-        if parent == from {
-            return;
-        }
-        self.propagate_from(parent, d_bytes, d_files, gen);
-    }
-
-    /// Add a delta to `start` and every ancestor above it.
-    ///
-    /// Bounded: a cycle in the parent links would otherwise hang the caller,
-    /// and those links come from a filesystem that may be damaged.
-    fn propagate_from(&mut self, start: DirKey, d_bytes: i128, d_files: i128, gen: u64) {
+    fn propagate(&mut self, from: DirKey, d_bytes: i128, d_files: i128) {
         if d_bytes == 0 && d_files == 0 {
             return;
         }
-        const MAX_DEPTH: usize = 256;
-        let mut current = start;
-        for _ in 0..MAX_DEPTH {
+        if let Some(&parent) = self.parents.get(&from) {
+            self.propagate_from(from, parent, d_bytes, d_files, false);
+        }
+    }
+
+    /// Apply a delta once per ancestor, even if the input contains a cycle.
+    /// A new generation identifies visited entries without allocating a set.
+    /// A move's second pass must also update shared ancestors already touched
+    /// by the subtraction. Use independent marks then and after saturation.
+    #[inline]
+    fn propagate_from(
+        &mut self,
+        from: DirKey,
+        current: DirKey,
+        d_bytes: i128,
+        d_files: i128,
+        second_pass: bool,
+    ) {
+        if d_bytes == 0 && d_files == 0 {
+            return;
+        }
+        let gen = self.generation;
+        if second_pass || gen == u64::MAX {
+            let mut seen = ahash::AHashSet::default();
+            self.walk_delta(from, current, d_bytes, d_files, |key, _| seen.insert(key));
+        } else {
+            self.walk_delta(from, current, d_bytes, d_files, |_, last| last != gen);
+        }
+    }
+
+    #[inline]
+    fn walk_delta(
+        &mut self,
+        from: DirKey,
+        mut current: DirKey,
+        d_bytes: i128,
+        d_files: i128,
+        mut first_visit: impl FnMut(DirKey, u64) -> bool,
+    ) {
+        let gen = self.generation;
+        while current != from {
             let entry = self.entries.entry(current).or_default();
+            if !first_visit(current, entry.generation) {
+                break;
+            }
             entry.subtree_bytes = apply_delta(entry.subtree_bytes, d_bytes);
             entry.subtree_files = apply_delta(entry.subtree_files, d_files);
             entry.generation = gen;
 
-            let Some(parent) = self.parents.get(&current).copied() else {
-                return;
+            let Some(&parent) = self.parents.get(&current) else {
+                break;
             };
-            if parent == current {
-                return;
-            }
             current = parent;
         }
     }
@@ -783,8 +811,14 @@ mod tests {
         ix.link(A, B);
         ix.link(B, A);
         ix.set_own(A, 100, 1);
-        // Bounded walk; reaching this line at all is the assertion.
-        assert!(ix.get(A).unwrap().subtree_bytes >= 100);
+        assert_eq!(ix.get(A).unwrap().subtree_bytes, 100);
+        assert_eq!(ix.get(B).unwrap().subtree_bytes, 100);
+        ix.link(C, A);
+        ix.set_own(C, 25, 2);
+        for key in [A, B] {
+            let row = ix.get(key).unwrap();
+            assert_eq!((row.subtree_bytes, row.subtree_files), (125, 3));
+        }
     }
 
     #[test]
@@ -805,7 +839,7 @@ mod tests {
     #[test]
     fn deep_nesting_still_reaches_the_root() {
         let mut ix = Index::new();
-        let depth = 100u64;
+        let depth = 1024u64;
         for i in 1..=depth {
             ix.link((1, i + 1), (1, i));
         }
@@ -815,6 +849,26 @@ mod tests {
             777,
             "propagation must cover realistic nesting"
         );
+    }
+
+    #[test]
+    fn moving_a_subtree_updates_shared_ancestors_even_at_saturation() {
+        for initial in [0, u64::MAX - 1] {
+            let mut ix = Index::new();
+            ix.generation = initial;
+            ix.link(A, ROOT);
+            ix.link(B, ROOT);
+            ix.set_own(C, 500, 1);
+            ix.link(C, A);
+            ix.link(C, B);
+            assert_eq!(ix.get(ROOT).unwrap().subtree_bytes, 500);
+            assert_eq!(ix.get(A).unwrap().subtree_bytes, 0);
+            assert_eq!(ix.get(B).unwrap().subtree_bytes, 500);
+            ix.set_own(C, 42, 1);
+            assert_eq!(ix.get(ROOT).unwrap().subtree_bytes, 42);
+            ix.remove(C);
+            assert_eq!(ix.get(ROOT).unwrap().subtree_bytes, 0);
+        }
     }
 
     // --- persistence ---------------------------------------------------------
