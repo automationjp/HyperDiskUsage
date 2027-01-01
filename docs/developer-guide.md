@@ -28,7 +28,7 @@ HyperDUは、ディスク容量調査のための**再利用可能な走査エ�
 
 典型的な実装ではディレクトリから名前を列挙し、それぞれのファイルのサイズを問い合わせます。HyperDUのWindows経路は `NtQueryDirectoryFile` の列挙結果から、名前・サイズ・割当サイズ・file IDをまとめて受け取り、追加のファイルオープンを減らします。
 
-Linuxは `getdents64` によるディレクトリエントリ取得と `statx` によるメタデータ取得を組み合わせます。**正確なサイズのために必要なI/Oまで不要になる方式ではありません。** ディレクトリ列挙の効率と並列スケジューリングを合わせて考えます。macOS用の `getattrlistbulk` 実装はありますが、現行の検証・Releaseには含まれていません。
+Linuxは `getdents64` によるディレクトリエントリ取得と `statx` によるメタデータ取得を組み合わせます。**正確なサイズのために必要なI/Oまで不要になる方式ではありません。** ディレクトリ列挙の効率と並列スケジューリングを合わせて考えます。macOS用の `getattrlistbulk` 実装はありますが、確認しているのは `scripts/lint/all.sh` によるmacOS向け `hyperdu-core` のClippyだけです（ターゲットが使える環境のみ）。実機での検証とReleaseは対象外です。
 
 これはAPIと設計パターンの比較です。すべての競合製品が個別取得だけを使っている、あるいは各最適化の効果を単独の倍率で実証した、という意味ではありません。実際の速度差には、ファイル数、木の形、キャッシュ、ストレージ、集計方法が影響します。
 
@@ -98,7 +98,7 @@ Agent SkillはCLIを使った手順であり、MCPサーバを動かさずに利
 | MFT | Windows MSVC・NTFSボリュームルート・管理者権限・対応条件が必要な任意経路。成功しても通常列挙との完全一致を保証しない |
 | MFTとInteractive | MFT成功時は `BatchFallback(Mft)` と `BatchCompleted` で一括配送を明示。MFT失敗から通常列挙へ戻る動作とは別 |
 | Linux index | `refresh` が保存値を更新し、`show` は保存値を `stale` として読む。自動追従watcherではない |
-| macOS | 実装の存在と検証・配布を区別。現行の検証とReleaseはWindows / Linux |
+| macOS | 実装の存在と検証・配布を区別。実機での検証とReleaseはWindows / Linuxで、macOSはターゲットが使える環境での `hyperdu-core` のClippyのみ |
 | 最低Rust版 | 現行ソースはcore 1.82、GUI 1.92、CLI 1.88。宣言値であり、自動では確認していない |
 
 現在のmanifestはcore 1.82、GUI 1.92、CLI 1.88に整合させています。自動CIはないため、依存や `rust-version` を変えたときは[セットアップ](setup.md)のコマンドをLinuxとWindowsで手動実行します。対象はコミット済みlockfileのdefault構成で、未検証のoptional featureや将来の依存更新まで一括保証するものではありません。公開済みベータ版のmanifestは不変です。
@@ -130,8 +130,26 @@ python3 scripts/package/test_registry.py
 GitHub Actionsのワークフローは2026-12-29にすべて廃止しました。pushやタグで自動実行される検証・配布・サイト公開はありません。
 
 - **検証**：`bash scripts/dev/setup_hooks.sh` で有効にするpre-pushフックが `scripts/lint/all.sh` を実行します。テストは含まれないため、前節のコマンドを手動で実行し、結果をPRに書きます。
-- **GitHub Release**：タグのpushだけでは成果物は作られません。`scripts/release/tag.sh vX.Y.Z --publish-local` は実行した環境でLinux向け成果物を作り、`gh` でReleaseへ登録します。Windows向けは `scripts/package/release.ps1` で別に作ります。
+- **GitHub Release**：タグのpushだけでは成果物は作られません。後述の手順で、LinuxとWindowsの成果物を手元から登録します。
 - **crates.io**：自動公開の経路はありません。`scripts/package/prepare_registry.py` は検証済み `.crate` から公開リクエストのデータを作るだけで、送信しません。公開順は `hyperdu-core`、`hyperdu`、`hyperdu-gui` です。
+
+GitHub Releaseは、次の順に進めます。
+
+1. 対象コミットで `bash scripts/release/tag.sh vX.Y.Z` を実行し、タグをoriginへpushします。`--publish-local` はタグを作りません。リモートにタグがないまま実行すると、`gh` が既定ブランチの先頭にタグを作り、成果物のビルド元と食い違うことがあります。
+2. ビルドするLinuxとWindowsの両方で、次の2つが同じコミットを示すことを確認します。
+
+   ```bash
+   git ls-remote --tags origin "refs/tags/vX.Y.Z^{}"
+   git rev-parse HEAD
+   ```
+
+3. Linuxで `bash scripts/release/tag.sh vX.Y.Z --publish-local` を実行します。Linux向け成果物を作り、`gh` でReleaseへ登録します。
+4. WindowsのPowerShellで成果物を作り、同じReleaseへ追加します。`release.ps1` は `dist/` を作り直すだけで、登録はしません。
+
+   ```powershell
+   pwsh scripts/package/release.ps1
+   gh release upload vX.Y.Z (Get-ChildItem dist -File | Where-Object Extension -ne '.log').FullName
+   ```
 
 オフラインテスト・パッケージ生成の成功と、実際のレジストリ公開成功は別の証拠です。PRを検証するためだけに新しい版を公開しないでください。
 
