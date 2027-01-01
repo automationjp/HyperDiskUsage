@@ -1385,6 +1385,11 @@ fn within_display_depth(path: &Path, roots: &[PathBuf], max_depth: Option<u64>) 
     let Some(limit) = max_depth else {
         return true;
     };
+    // Even a one-byte component needs a byte of the path. This also
+    // covers limits too wide for usize on 32-bit targets.
+    if limit >= path.as_os_str().len() as u64 {
+        return true;
+    }
     roots
         .iter()
         // First operand in command-line order, not the closest one. du walks
@@ -1394,9 +1399,9 @@ fn within_display_depth(path: &Path, roots: &[PathBuf], max_depth: Option<u64>) 
         // `--max-depth 1 root root/a` print `root/a/a1`, which is two levels
         // below the operand that owns it.
         .find_map(|root| path.strip_prefix(root).ok())
-        .map(|rel| rel.components().count() as u64)
-        // Not under any operand: not ours to hide.
-        .is_none_or(|depth| depth <= limit)
+        // A component at index `limit` already puts this path too deep.
+        // Stop there, even if a scan reached many more levels.
+        .is_none_or(|rel| rel.components().nth(limit as usize).is_none())
 }
 
 /// Orders rows the way du lays a tree out: every child before its parent, so
@@ -1711,6 +1716,20 @@ mod display_depth_tests {
     fn naming_the_inner_operand_first_measures_from_it() {
         let roots = vec![PathBuf::from("/r/a"), PathBuf::from("/r")];
         assert!(within_display_depth(Path::new("/r/a/b"), &roots, Some(1)));
+    }
+
+    #[test]
+    fn deep_paths_obey_component_boundaries_and_large_limits() {
+        let mut path = PathBuf::from("/r");
+        for _ in 0..256 {
+            path.push("child");
+        }
+        for limit in [0, 1, 255, 256, 257, 1 << 32, u64::MAX] {
+            assert_eq!(
+                within_display_depth(&path, &roots(), Some(limit)),
+                limit >= 256
+            );
+        }
     }
 
     #[test]
