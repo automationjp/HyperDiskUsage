@@ -21,6 +21,7 @@ const INGEST_MS: u64 = 3;
 const REFRESH_MS: u64 = 250;
 /// Bound recursive tree rendering. Deeper directories remain accessible in the table.
 const MAX_TREE_DEPTH: usize = 64;
+const MAX_TREE_ROWS: usize = 1500;
 
 /// What the scan is doing. Kept as data and worded at paint time, so switching
 /// the language also rewords a message that is already on screen.
@@ -633,21 +634,52 @@ ui.add(egui::DragValue::new(&mut self.params.dir_yield).range(0..=1_000_000));
         }
     }
 
-    /// The tree, expanded lazily. Only directories the user opened are walked,
-    /// so an unopened subtree costs nothing regardless of how big it is.
+    /// Walk only expanded branches. Offscreen rows need a position, but no
+    /// label formatting, text layout, interaction widgets or spinners.
+    fn collect_tree_rows<'a>(
+        &'a self,
+        dir: &'a Path,
+        depth: usize,
+        rows: &mut Vec<(&'a Path, usize)>,
+    ) {
+        rows.push((dir, depth));
+        if depth == MAX_TREE_DEPTH || !self.expanded.contains(dir) {
+            return;
+        }
+        for &index in self.model.children_of(dir).iter().take(500) {
+            if rows.len() == MAX_TREE_ROWS {
+                break;
+            }
+            self.collect_tree_rows(self.model.entry(index).0, depth + 1, rows);
+        }
+    }
+
     fn tree(&mut self, ui: &mut egui::Ui) {
-        let root = self.model.root.clone();
-        if root.as_os_str().is_empty() {
+        if self.model.root.as_os_str().is_empty() {
             ui.label(
                 self.lang
                     .t("スキャン結果なし", "No scan results", "暂无扫描结果"),
             );
             return;
         }
+        let mut rows = Vec::new();
+        self.collect_tree_rows(&self.model.root, 0, &mut rows);
         let mut navigate = None;
-        let mut toggles: Vec<PathBuf> = Vec::new();
-        let mut budget = 1500;
-        self.tree_row(ui, &root, 0, &mut navigate, &mut toggles, &mut budget);
+        let mut toggles = Vec::new();
+        let text_height = ui.text_style_height(&egui::TextStyle::Button);
+        let row_height = ui
+            .spacing()
+            .interact_size
+            .y
+            .max(text_height + 2.0 * ui.spacing().button_padding.y);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, rows.len(), |ui, visible| {
+                ui.spacing_mut().interact_size.y = row_height;
+                for &(dir, depth) in &rows[visible] {
+                    self.tree_row(ui, dir, depth, &mut navigate, &mut toggles);
+                }
+            });
         for p in toggles {
             if !self.expanded.remove(&p) {
                 self.expanded.insert(p);
@@ -665,12 +697,7 @@ ui.add(egui::DragValue::new(&mut self.params.dir_yield).range(0..=1_000_000));
         depth: usize,
         navigate: &mut Option<PathBuf>,
         toggles: &mut Vec<PathBuf>,
-        budget: &mut usize,
     ) {
-        if depth > MAX_TREE_DEPTH || *budget == 0 {
-            return;
-        }
-        *budget -= 1;
         let open = self.expanded.contains(dir);
         let expandable = self.model.has_children(dir);
         let name = if depth == 0 {
@@ -690,19 +717,20 @@ ui.add(egui::DragValue::new(&mut self.params.dir_yield).range(0..=1_000_000));
                 ui.add_space(20.0);
             }
             let selected = self.current == dir;
-            if ui.selectable_label(selected, name).clicked() {
+            // Keep even a filename containing newlines within one virtual row.
+            if ui
+                .add(egui::Button::selectable(selected, name).truncate())
+                .on_hover_ui(|ui| {
+                    ui.label(dir.display().to_string());
+                })
+                .clicked()
+            {
                 *navigate = Some(dir.to_path_buf());
             }
             if self.scanning() && self.model.is_pending(dir) {
                 ui.spinner();
             }
         });
-        if open {
-            for &i in self.model.children_of(dir).iter().take(500) {
-                let (child, _) = self.model.entry(i);
-                self.tree_row(ui, child, depth + 1, navigate, toggles, budget);
-            }
-        }
     }
 
     /// Children of the current directory, largest first.
@@ -833,11 +861,7 @@ impl App {
                     "Up to 500 per level and 1,500 rows in all. The list on the right shows everything.",
                     "每层最多 500 项，共 1500 行。完整内容见右侧列表。",
                 ));
-                // Without this the panel simply clipped everything past the
-                // window height, with no way to reach it.
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.tree(ui));
+                self.tree(ui);
             });
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.model.root.as_os_str().is_empty() {
