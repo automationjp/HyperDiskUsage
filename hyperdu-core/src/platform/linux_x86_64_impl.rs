@@ -7,6 +7,7 @@ use std::{
 mod batch;
 #[cfg(not(target_env = "musl"))]
 mod strict;
+mod yield_read;
 
 use crate::{
     common_ops::{
@@ -130,18 +131,44 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     'read: while !opt.cancel.load(Ordering::Relaxed) {
         #[cfg(any(feature = "prof-tracy", feature = "prof-puffin"))]
         profiling::scope!("getdents64_loop");
-        let nread = unsafe {
-            libc::syscall(
-                SYS_GETDENTS64,
-                fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-            )
-        } as isize;
-        if nread < 0 {
-            record_error(opt, &last_os_error_systemcall(dir, "getdents64"));
-            break;
-        }
+        // When filters may skip most entries, keep the usual full-buffer
+        // reads. A yield counts only entries that pass the filters.
+        let size = if !opt.needs_path_filter && opt.exclude_contains.is_empty() {
+            yield_read::read_size(buf.len(), yield_every, processed)
+        } else {
+            buf.len()
+        };
+        let result = yield_read::read(buf.len(), size, &opt.cancel, |len| {
+            // SAFETY: both the shortened read and the full-size retry are
+            // within buf. The directory stays open for the whole loop.
+            let n = unsafe {
+                libc::syscall(
+                    SYS_GETDENTS64,
+                    fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    len,
+                )
+            } as isize;
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n)
+            }
+        });
+        let nread = match result {
+            Ok(n) => n,
+            Err(source) => {
+                record_error(
+                    opt,
+                    &crate::error_handling::ScanError::SystemCall {
+                        path: dir.to_path_buf(),
+                        call: "getdents64",
+                        errno: source.raw_os_error().unwrap_or(libc::EIO),
+                    },
+                );
+                break;
+            }
+        };
         if nread == 0 {
             break;
         }
