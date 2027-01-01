@@ -1,61 +1,99 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ahash::AHashMap as HashMap;
 
 use crate::{Stat, StatMap};
 
-#[inline(always)]
-fn depth_of(p: &Path) -> usize {
-    p.components().count()
-}
-
-/// Propagate each directory's totals into its ancestors.
+/// Propagate each directory's totals into its nearest recorded ancestor.
 ///
-/// Only directories that are already present in the map receive contributions,
-/// so no entries are created above the scan root. Every directory that was
-/// enumerated is present (backends insert the directory entry before reading
-/// it), hence the chain root..leaf is always complete.
-///
-/// Complexity: O(n log n) for the depth sort plus O(n) hash lookups; keys are
-/// moved, never cloned.
-pub fn rollup_child_to_parent(map: StatMap) -> StatMap {
-    let n = map.len();
-    if n <= 1 {
+/// Each directory waits for all recorded children, so a leaf can be charged
+/// immediately and a parent is charged once its final child has completed.
+/// The original map retains every key and allocation. The extra index borrows
+/// the paths while the nodes hold disjoint mutable references to their stats.
+pub fn rollup_child_to_parent(mut map: StatMap) -> StatMap {
+    if map.len() <= 1 {
         return map;
     }
-    let mut entries: Vec<(usize, PathBuf, Stat)> =
-        map.into_iter().map(|(p, s)| (depth_of(&p), p, s)).collect();
-    // Deepest first so a directory is complete before it is added to its parent.
-    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
-    let (paths, mut stats): (Vec<PathBuf>, Vec<Stat>) =
-        entries.into_iter().map(|(_, p, s)| (p, s)).unzip();
-    let index: HashMap<&Path, usize> = paths
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.as_path(), i))
-        .collect();
-    for i in 0..n {
-        // Walk up to the nearest ancestor that is present. The immediate parent
-        // is the normal case; looking further keeps a subtree's totals from
-        // being dropped when a link in the chain is missing, for instance an
-        // unreadable directory.
-        let Some(j) = paths[i]
-            .ancestors()
-            .skip(1)
-            .find_map(|a| index.get(a).copied())
-        else {
-            continue;
-        };
-        let total = stats[i];
-        stats[j].add(&total);
+
+    struct Node<'a> {
+        stat: &'a mut Stat,
+        parent: Option<usize>,
+        pending: usize,
+    }
+
+    let mut nodes = Vec::with_capacity(map.len());
+    let mut index = HashMap::<&Path, usize>::with_capacity(map.len());
+    for (path, stat) in &mut map {
+        index.insert(path, nodes.len());
+        nodes.push(Node {
+            stat,
+            parent: None,
+            pending: 0,
+        });
+    }
+    for (&path, &id) in &index {
+        // The immediate parent can be absent, e.g. after a read error.
+        if let Some(&parent) = path.ancestors().skip(1).find_map(|p| index.get(p)) {
+            nodes[id].parent = Some(parent);
+            nodes[parent].pending += 1;
+        }
     }
     drop(index);
-    paths.into_iter().zip(stats).collect()
+    for i in 0..nodes.len() {
+        let mut child = i;
+        while nodes[child].pending == 0 {
+            // Consume the edge: a parent reached before its own turn in the
+            // outer loop must not be counted a second time.
+            let Some(parent) = nodes[child].parent.take() else {
+                break;
+            };
+            let total = *nodes[child].stat;
+            nodes[parent].stat.add(&total);
+            nodes[parent].pending -= 1;
+            child = parent;
+        }
+    }
+    map
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    #[test]
+    fn mixed_roots_and_missing_parents_match_independent_prefix_sums() {
+        let mut input = StatMap::default();
+        for root in ["/a", "/ab", "relative"] {
+            let root = PathBuf::from(root);
+            input.insert(root.clone(), stat(2));
+            for i in 1..=48 {
+                let branch = root.join(format!("d{}", i % 8));
+                if i % 2 == 0 {
+                    input.insert(branch.clone(), stat(i));
+                }
+                input.insert(branch.join("missing").join(i.to_string()), stat(i));
+            }
+        }
+        input.insert(PathBuf::from(""), stat(1));
+        let result = rollup_child_to_parent(input.clone());
+        assert_eq!(result.len(), input.len());
+        for (dir, actual) in &result {
+            // Empty relative paths cannot be ancestors of absolute paths.
+            let expected = input
+                .iter()
+                .filter(|(p, _)| p.ancestors().any(|a| a == dir.as_path()))
+                .map(|(_, value)| value.files)
+                .sum();
+            let want = stat(expected);
+            assert_eq!(
+                (actual.files, actual.logical, actual.physical),
+                (want.files, want.logical, want.physical),
+                "{dir:?}"
+            );
+        }
+    }
 
     fn stat(files: u64) -> Stat {
         Stat {
