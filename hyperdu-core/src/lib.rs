@@ -843,40 +843,75 @@ pub fn scan_roots(roots: &[PathBuf], opt: &Options) -> Vec<(PathBuf, Result<Stat
             .collect();
     }
 
-    // Group by device, preserving the caller's order within each group.
-    let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
-    for (i, r) in roots.iter().enumerate() {
-        let dev = platform::filesystem_id(r);
-        match groups.iter_mut().find(|(d, _)| *d == dev && dev != 0) {
-            Some((_, idx)) => idx.push(i),
-            // Device 0 means "unknown", and two unknowns are not known to be
-            // the same device, so each gets its own group.
-            None => groups.push((dev, vec![i])),
-        }
-    }
+    let groups = root_groups(
+        roots.iter().map(|r| platform::filesystem_id(r)),
+        effective_threads(opt),
+    );
+    scan_groups(roots, groups, |root| scan_directory(root, opt))
+}
 
+/// Preserve input order within each device. Roots without an identity (e.g.
+/// missing paths) can overlap, but must not start one OS thread per error.
+fn root_groups(devices: impl Iterator<Item = u64>, max_unknown: usize) -> Vec<Vec<usize>> {
+    let mut known: HashMap<u64, usize> = HashMap::default();
+    let mut unknown = Vec::new();
+    let mut next = 0;
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, dev) in devices.enumerate() {
+        let lane = if dev != 0 {
+            *known.entry(dev).or_insert(groups.len())
+        } else {
+            if unknown.len() < max_unknown {
+                unknown.push(groups.len());
+            }
+            let lane = unknown[next];
+            next = (next + 1) % max_unknown;
+            lane
+        };
+        if lane == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[lane].push(i);
+    }
+    groups
+}
+
+fn scan_groups(
+    roots: &[PathBuf],
+    groups: Vec<Vec<usize>>,
+    scan: impl Fn(&Path) -> Result<StatMap> + Sync,
+) -> Vec<(PathBuf, Result<StatMap>)> {
+    if groups.len() == 1 {
+        // Common case: do not start a coordinator thread just to join it.
+        return roots
+            .iter()
+            .map(|root| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan(root)))
+                    .unwrap_or_else(|_| Err(anyhow!("scan for {} failed", root.display())));
+                (root.clone(), result)
+            })
+            .collect();
+    }
     let mut out: Vec<Option<Result<StatMap>>> = (0..roots.len()).map(|_| None).collect();
     std::thread::scope(|scope| {
+        let scan = &scan;
         let handles: Vec<_> = groups
-            .iter()
-            .map(|(_, idx)| {
-                scope.spawn(move || {
-                    idx.iter()
-                        .map(|&i| (i, scan_directory(&roots[i], opt)))
+            .into_iter()
+            .map(|indices| {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    indices
+                        .into_iter()
+                        .map(|i| (i, scan(&roots[i])))
                         .collect::<Vec<_>>()
                 })
             })
             .collect();
-        for h in handles {
-            // A worker thread panicking must not lose the other groups'
-            // results, so the failure is reported per root instead.
-            match h.join() {
-                Ok(results) => {
-                    for (i, r) in results {
-                        out[i] = Some(r);
-                    }
+        for handle in handles.into_iter().flatten() {
+            // A failed group must not hide results from the remaining devices.
+            if let Ok(results) = handle.join() {
+                for (i, r) in results {
+                    out[i] = Some(r);
                 }
-                Err(_) => return,
             }
         }
     });
@@ -890,6 +925,60 @@ pub fn scan_roots(roots: &[PathBuf], opt: &Options) -> Vec<(PathBuf, Result<Stat
             (r, res)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_devices_share_a_bounded_number_of_lanes() {
+        let groups = root_groups([1, 0, 2, 0, 1, 0, 2, 0, 0].into_iter(), 2);
+        assert_eq!(groups, [vec![0, 4], vec![1, 5, 8], vec![2, 6], vec![3, 7]]);
+        assert_eq!(root_groups(std::iter::repeat_n(0, 10000), 3).len(), 3);
+    }
+
+    #[test]
+    fn one_device_uses_the_calling_thread_and_preserves_input_order() {
+        let caller = std::thread::current().id();
+        let roots = ["second", "first", "second"].map(PathBuf::from);
+        let groups = root_groups([11, 11, 11].into_iter(), 2);
+        let result = scan_groups(&roots, groups, |_| {
+            assert_eq!(std::thread::current().id(), caller);
+            Ok(StatMap::default())
+        });
+        for ((path, result), expected) in result.into_iter().zip(roots) {
+            assert_eq!(path, expected);
+            assert!(result.is_ok());
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_failed_inline_scan_preserves_the_other_roots() {
+        let roots = ["bad", "ok"].map(PathBuf::from);
+        let groups = root_groups([1, 1].into_iter(), 2);
+        let result = scan_groups(&roots, groups, |path| {
+            assert_ne!(path, Path::new("bad"));
+            Ok(StatMap::default())
+        });
+        assert!(result[0].1.is_err());
+        assert!(result[1].1.is_ok());
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panicked_group_cannot_discard_other_devices() {
+        let roots = ["bad", "ok", "also-ok"].map(PathBuf::from);
+        let groups = root_groups([1, 2, 2].into_iter(), 2);
+        let result = scan_groups(&roots, groups, |path| {
+            assert_ne!(path, Path::new("bad"));
+            Ok(StatMap::default())
+        });
+        assert!(result[0].1.is_err());
+        assert!(result[1].1.is_ok());
+        assert!(result[2].1.is_ok());
+    }
 }
 
 /// Whether the MFT backend's platform, privilege and root preconditions apply.
