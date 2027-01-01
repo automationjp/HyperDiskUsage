@@ -1204,10 +1204,31 @@ fn run_worker(
     local_map
 }
 
-fn merge_into(acc: &mut StatMap, part: StatMap) {
+fn merge_into(acc: &mut StatMap, mut part: StatMap) {
     if acc.is_empty() {
         *acc = part;
         return;
+    }
+    if part.len() > acc.capacity() {
+        // When a later worker owns most directories, checking and inserting
+        // the smaller table costs two lookups per earlier path. Avoid taking
+        // over a sparsely populated table from a custom scanner.
+        let earlier = acc.len();
+        if earlier <= part.len() / 2
+            && part.capacity() <= part.len().saturating_mul(2)
+            && acc.keys().all(|path| {
+                // Path equality ignores separators and some "." components.
+                // Keep the first spelling seen by callers and reports.
+                part.get_key_value(path)
+                    .is_none_or(|(later, _)| path.as_os_str() == later.as_os_str())
+            })
+        {
+            std::mem::swap(acc, &mut part);
+        } else {
+            // The union must contain at least part.len() keys. Reserving for
+            // their sum can double the table even if every key overlaps.
+            acc.reserve(part.len() - earlier);
+        }
     }
     for (k, v) in part {
         acc.entry(k).or_default().add(&v);
@@ -1412,6 +1433,84 @@ pub(crate) fn wname_matches(name: &[u16], opt: &Options) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn worker_map(first: usize, count: usize, files: u64) -> StatMap {
+        let mut map = StatMap::with_capacity(count);
+        for i in first..first + count {
+            map.insert(
+                PathBuf::from(format!("root/dir-{i}")),
+                Stat {
+                    files,
+                    logical: files * 3,
+                    physical: files * 8,
+                },
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn skewed_merges_preserve_all_fields_in_both_orders() {
+        for reverse in [false, true] {
+            let mut parts = [worker_map(0, 8, 1), worker_map(4, 128, 2)];
+            if reverse {
+                parts.reverse();
+            }
+            let mut merged = StatMap::default();
+            for part in parts {
+                merge_into(&mut merged, part);
+            }
+            merge_into(&mut merged, StatMap::default());
+            assert_eq!(merged.len(), 132);
+            for i in 0..132 {
+                let files = u64::from(i < 8) + 2 * u64::from(i >= 4);
+                let s = merged[&PathBuf::from(format!("root/dir-{i}"))];
+                assert_eq!(
+                    (s.files, s.logical, s.physical),
+                    (files, 3 * files, 8 * files)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn later_larger_maps_keep_the_first_spelling_of_equal_paths() {
+        for first in ["root//dir-0", "root/./dir-0", "root/dir-0/"] {
+            let mut merged = StatMap::default();
+            merged.insert(PathBuf::from(first), Stat::default());
+            for count in [64, 512] {
+                merge_into(&mut merged, worker_map(0, count, 1));
+            }
+            let (path, stat) = merged.get_key_value(Path::new("root/dir-0")).unwrap();
+            assert_eq!(path.as_os_str(), first);
+            assert_eq!(stat.files, 2);
+            assert_eq!(merged.len(), 512);
+        }
+    }
+
+    #[test]
+    fn overlapping_worker_maps_do_not_reserve_for_duplicate_keys() {
+        // Leave one slot free so growth cannot be an implementation detail
+        // of looking up a key in a completely full hash table.
+        let count = StatMap::with_capacity(256).capacity() - 1;
+        for earlier in [8, count] {
+            let mut merged = worker_map(0, earlier, 1);
+            let later = worker_map(0, count, 2);
+            let limit = later.capacity();
+            merge_into(&mut merged, later);
+            assert_eq!(merged.len(), count);
+            assert_eq!(merged.capacity(), limit);
+            assert_eq!(merged[Path::new("root/dir-0")].files, 3);
+        }
+
+        let mut merged = worker_map(0, 8, 1);
+        let mut sparse = worker_map(0, count, 2);
+        sparse.reserve(count * 8);
+        let oversized = sparse.capacity();
+        merge_into(&mut merged, sparse);
+        assert_eq!(merged.len(), count);
+        assert!(merged.capacity() < oversized);
+    }
 
     #[cfg(windows)]
     #[test]
