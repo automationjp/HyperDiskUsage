@@ -57,8 +57,9 @@ depends = "$auto"
 # without one every Japanese or Chinese label is tofu. Noto CJK covers both.
 # rfd opens the save/folder dialogs through the XDG portal by dlopen()ing libdbus,
 # which $auto cannot see, and runs `zenity` when that fails; with neither the
-# dialog never opens and export looks cancelled.
-recommends = "fonts-noto-cjk, libdbus-1-3, xdg-desktop-portal-gtk | xdg-desktop-portal-backend | zenity"
+# dialog never opens and export looks cancelled. Backends are named one by one because
+# the virtual xdg-desktop-portal-backend is also provided by ones without a FileChooser.
+recommends = "fonts-noto-cjk, libdbus-1-3, xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde | zenity"
 maintainer = "HyperDU Maintainers <maintainers@example.com>"
 extended-description = "Hyper-fast disk usage analyzer GUI."
 # An explicit assets list turns OFF cargo-deb's automatic binary inclusion, so the
@@ -95,4 +96,4 @@ assets = [
 # Weak deps for the file dialogs: auto-req misses the dlopen()ed libdbus (see deb).
 [package.metadata.generate-rpm.recommends]
 dbus-libs = "*"
-"(xdg-desktop-portal or zenity)" = ""
+"(xdg-desktop-portal-gtk or xdg-desktop-portal-gnome or xdg-desktop-portal-kde or zenity)" = ""
