@@ -927,8 +927,84 @@ pub fn scan_directory(root: impl AsRef<Path>, opt: &Options) -> Result<StatMap> 
         return Ok(StatMap::default());
     }
 
+    // A synchronous, one-worker native scan has nothing to overlap with
+    // a new thread. Keep callbacks, custom scanners and CPU affinity on
+    // their usual worker threads. Bound scratch retained on the caller.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if effective_threads(opt) == 1
+        && opt.progress_callback.is_none()
+        && opt.progress_sample_callback.is_none()
+        && opt.error_report.is_none()
+        && opt.getdents_buf_bytes <= 128 * 1024
+        && pin_cpu_count() == 0
+    {
+        if !root.exists() {
+            return Err(anyhow!("root does not exist: {}", root.display()));
+        }
+        let (options, workers, sched) = prepare_scan(root, opt, 1);
+        let direct = run_worker(
+            0,
+            &workers[0],
+            &sched,
+            &options,
+            &AtomicU64::new(0),
+            &crate::scanner::platform_scanner(),
+            WorkerControl::default(),
+        );
+        return Ok(rollup::rollup_child_to_parent(direct));
+    }
     let scanner = Arc::new(crate::scanner::platform_scanner());
     scan_directory_with(root, opt, scanner)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+#[test]
+fn single_worker_native_scan_matches_threaded_results_and_keeps_callbacks_off_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("child");
+    std::fs::create_dir(&sub).unwrap();
+    for n in 0..257 {
+        std::fs::write(sub.join(format!("item-{n}")), b"payload").unwrap();
+    }
+    std::fs::hard_link(sub.join("item-0"), sub.join("alias")).unwrap();
+    for size in [128 * 1024, 4096] {
+        let opt = Options {
+            threads: 1,
+            getdents_buf_bytes: size,
+            ..Default::default()
+        };
+        opt.dir_yield_every.store(17, Ordering::Relaxed);
+        let native = scan_directory(dir.path(), &opt).unwrap();
+        let threaded = scan_directory_with(
+            dir.path(),
+            &opt,
+            Arc::new(crate::scanner::platform_scanner()),
+        )
+        .unwrap();
+        assert_eq!(native.len(), 2);
+        assert_eq!(native.len(), threaded.len());
+        for (path, row) in native {
+            let other = threaded[&path];
+            assert_eq!(
+                (row.files, row.logical, row.physical),
+                (257, 257 * 7, other.physical)
+            );
+            assert_eq!((other.files, other.logical), (257, 257 * 7));
+        }
+    }
+    let caller = std::thread::current().id();
+    let off_thread = Arc::new(AtomicBool::new(false));
+    let flag = off_thread.clone();
+    let opt = Options {
+        threads: 1,
+        progress_every: 1,
+        progress_callback: Some(Arc::new(move |_| {
+            flag.store(std::thread::current().id() != caller, Ordering::Relaxed);
+        })),
+        ..Default::default()
+    };
+    scan_directory(dir.path(), &opt).unwrap();
+    assert!(off_thread.load(Ordering::Relaxed));
 }
 
 /// Deliver a whole scan or completed child subtrees using the same native scanner.
