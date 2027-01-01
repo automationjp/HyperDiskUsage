@@ -5,7 +5,6 @@
 > **Find what fills your disk — with one engine for people, applications, and agents.**
 > A Rust disk-usage analyzer combining platform-specific metadata reads with parallel traversal. Inspect from the CLI, explore in the GUI, or pass structured results to an AI agent through MCP.
 
-[![CI](https://github.com/automationjp/HyperDiskUsage/actions/workflows/ci.yml/badge.svg)](https://github.com/automationjp/HyperDiskUsage/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/hyperdu.svg)](https://crates.io/crates/hyperdu)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -22,7 +21,7 @@ hyperdu . --top 20
 
 The crate and executable are both **`hyperdu`**, not the retired name `hyperdu-cli`. One installation provides the CLI and the MCP server; the server starts only when you run `hyperdu mcp`.
 
-**Prebuilt Windows / Linux binaries do not require Rust to run.** For source builds, use a recent stable Rust and platform build tools. Current source declares Rust 1.82 for core, 1.92 for GUI, and 1.88 for CLI, with Linux / Windows CI at each floor. Immutable published beta manifests are not rewritten by this source fix; use a recent stable Rust when installing the published package.
+**Prebuilt Windows / Linux binaries do not require Rust to run.** For source builds, use a recent stable Rust and platform build tools. Current source declares Rust 1.82 for core, 1.92 for GUI, and 1.88 for CLI. Immutable published beta manifests are not rewritten by this source fix; use a recent stable Rust when installing the published package.
 
 ## What changes compared with a conventional implementation?
 
@@ -184,9 +183,9 @@ For winget, check the actual catalog with `winget search --id automationjp.Hyper
 
 | OS | Current verification / distribution scope |
 |---|---|
-| Windows | Native CI, NTFS fixture, CLI / GUI distribution |
-| Linux | CI, CLI / GUI distribution, ext4 benchmark above |
-| macOS | `getattrlistbulk` implementation exists, but no current CI or release target. CLI verification is incomplete; GUI use is not guaranteed |
+| Windows | Local builds and tests, CLI / GUI distribution |
+| Linux | Local builds and tests, CLI / GUI distribution, ext4 benchmark above |
+| macOS | `getattrlistbulk` implementation exists, but it is not a current verification or release target. CLI verification is incomplete; GUI use is not guaranteed |
 
 Windows `--mft` is an experimental opt-in path requiring an NTFS volume root, administrator privileges, and supported options. Incomplete required reads or parsing fall back to normal enumeration. **Successful MFT parsing is not proof of complete accounting parity.** [MFT boundaries](docs/en/architecture.md)
 
@@ -212,7 +211,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run -p hyperdu -- --help
 ```
 
-See the [developer guide](docs/developer-guide.md) for crate responsibilities, Rust integration, CI / publication trust boundaries, and feature-specific checks. Tracy and Puffin cannot be enabled together; do not use `--all-features` as an aggregate verification command.
+See the [developer guide](docs/developer-guide.md) for crate responsibilities, Rust integration, the current state of verification and publication, and feature-specific checks. Tracy and Puffin cannot be enabled together; do not use `--all-features` as an aggregate verification command.
 
 [Architecture](docs/en/architecture.md) · [Setup](docs/en/setup.md) · [Historical documents](docs/old/README.md) · [Documentation index](docs/en/README.md)
 

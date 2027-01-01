@@ -50,7 +50,7 @@ Top 3 under D:\data (physical desc):
 
 ## 原理与边界
 
-Windows `NtQueryDirectoryFile` 批量获取名称、分配大小、文件 ID 等信息，减少额外的文件打开。Linux 使用 `getdents64` 和 `statx`，并行处理必要的元数据读取。各工作线程的 LIFO 队列与 work stealing 向不均衡目录树分配工作。macOS 的 `getattrlistbulk` 实现目前不在 CI 和 Release 范围内。
+Windows `NtQueryDirectoryFile` 批量获取名称、分配大小、文件 ID 等信息，减少额外的文件打开。Linux 使用 `getdents64` 和 `statx`，并行处理必要的元数据读取。各工作线程的 LIFO 队列与 work stealing 向不均衡目录树分配工作。macOS 的 `getattrlistbulk` 实现目前不在验证和 Release 范围内。
 
 `--mft` 是有条件的实验性 Windows NTFS 路径。必要读取或解析不完整时回退到普通枚举，但解析成功并不保证统计完全一致。HyperDU 也没有实现 GNU / POSIX `du` 的全部参数。[比较与限制](../README.zh-CN.md)
 

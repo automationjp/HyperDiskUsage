@@ -28,9 +28,9 @@
     "engine_title": "速さは、走査の中に。",
     "engine_intro": "メタデータの取り方と、仕事の配り方を変える。OS固有の読み取りで追加の処理を減らし、ワーカーごとのキューとwork stealingで偏ったディレクトリ木を処理します。",
     "platforms": [
-      {"name": "Windows", "api": "NtQueryDirectoryFile", "text": "名前・サイズ・割当サイズ・file IDをまとめて取得。追加のファイルオープンを減らし、大きなフォルダを走査します。", "tag": "NTFS · native CI"},
+      {"name": "Windows", "api": "NtQueryDirectoryFile", "text": "名前・サイズ・割当サイズ・file IDをまとめて取得。追加のファイルオープンを減らし、大きなフォルダを走査します。", "tag": "NTFS"},
       {"name": "Linux", "api": "getdents64 + statx", "text": "ディレクトリエントリと必要なメタデータを読み、並列に集計。正確なサイズ取得のためのI/Oまで省く方式ではありません。", "tag": "CLI · GNU du comparison"},
-      {"name": "macOS", "api": "getattrlistbulk", "text": "一括メタデータ取得の実装があります。ただし現行CI・Releaseの対象ではなく、CLIの検証も未完了です。", "tag": "Implementation · not in current CI"}
+      {"name": "macOS", "api": "getattrlistbulk", "text": "一括メタデータ取得の実装があります。ただし現行の検証・Releaseの対象ではなく、CLIの検証も未完了です。", "tag": "Implementation · not verified"}
     ],
     "architecture": "アーキテクチャを読む",
     "mft": "Windows NTFSのボリュームルートでは、権限と対応条件を満たせば --mft の直接読み取りを試せます。不完全な必須読み取りや解析は通常列挙へ戻りますが、成功時の完全な集計一致を保証するものではありません。",
@@ -104,9 +104,9 @@
     "engine_title": "Fast, from the filesystem up.",
     "engine_intro": "Change how metadata is read and how work is shared. Platform-specific reads reduce extra operations; per-worker queues and work stealing distribute traversal across uneven directory trees.",
     "platforms": [
-      {"name": "Windows", "api": "NtQueryDirectoryFile", "text": "Batches names, sizes, allocation sizes, and file IDs to reduce additional file opens while scanning large folders.", "tag": "NTFS · native CI"},
+      {"name": "Windows", "api": "NtQueryDirectoryFile", "text": "Batches names, sizes, allocation sizes, and file IDs to reduce additional file opens while scanning large folders.", "tag": "NTFS"},
       {"name": "Linux", "api": "getdents64 + statx", "text": "Reads directory entries and required metadata, then aggregates in parallel. It does not eliminate the I/O needed for accurate sizes.", "tag": "CLI · GNU du comparison"},
-      {"name": "macOS", "api": "getattrlistbulk", "text": "Bulk metadata reading is implemented, but macOS is outside current CI and release targets. CLI verification remains incomplete.", "tag": "Implementation · not in current CI"}
+      {"name": "macOS", "api": "getattrlistbulk", "text": "Bulk metadata reading is implemented, but macOS is outside current verification and release targets. CLI verification remains incomplete.", "tag": "Implementation · not verified"}
     ],
     "architecture": "Read the architecture",
     "mft": "On eligible Windows NTFS volume roots, --mft can try direct reads with the required privileges and options. Incomplete required reads or parsing fall back to enumeration; success does not guarantee complete accounting parity.",
@@ -180,9 +180,9 @@
     "engine_title": "从文件系统开始提速。",
     "engine_intro": "改变元数据读取与任务分配方式。平台专用读取减少额外操作，各工作线程的队列和 work stealing 为不均衡目录树分配遍历任务。",
     "platforms": [
-      {"name": "Windows", "api": "NtQueryDirectoryFile", "text": "批量获取名称、大小、分配大小和文件 ID，减少额外文件打开，高效扫描大型目录。", "tag": "NTFS · native CI"},
+      {"name": "Windows", "api": "NtQueryDirectoryFile", "text": "批量获取名称、大小、分配大小和文件 ID，减少额外文件打开，高效扫描大型目录。", "tag": "NTFS"},
       {"name": "Linux", "api": "getdents64 + statx", "text": "读取目录项和必要元数据，并行汇总；不会省去准确计算大小所需的 I/O。", "tag": "CLI · GNU du comparison"},
-      {"name": "macOS", "api": "getattrlistbulk", "text": "已实现批量元数据读取，但 macOS 不在当前 CI 和 Release 范围内，CLI 验证尚未完成。", "tag": "Implementation · not in current CI"}
+      {"name": "macOS", "api": "getattrlistbulk", "text": "已实现批量元数据读取，但 macOS 不在当前验证和 Release 范围内，CLI 验证尚未完成。", "tag": "Implementation · not verified"}
     ],
     "architecture": "阅读架构文档",
     "mft": "满足权限和参数条件的 Windows NTFS 卷根目录可用 --mft 尝试直接读取。必要读取或解析不完整时回退到普通枚举，但成功并不保证统计完全一致。",

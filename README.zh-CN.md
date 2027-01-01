@@ -5,7 +5,6 @@
 > **找出磁盘空间去向，让人、应用和 AI 助手共用一个扫描引擎。**
 > HyperDU 使用 Rust，将操作系统专用元数据读取与并行遍历结合起来。通过 CLI 检查、GUI 逐层探索，或通过 MCP 向 AI 助手提供结构化结果。
 
-[![CI](https://github.com/automationjp/HyperDiskUsage/actions/workflows/ci.yml/badge.svg)](https://github.com/automationjp/HyperDiskUsage/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/hyperdu.svg)](https://crates.io/crates/hyperdu)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -22,7 +21,7 @@ hyperdu . --top 20
 
 crate 和可执行文件的名称都是 **`hyperdu`**，不是已废弃的 `hyperdu-cli`。一次安装包含 CLI 和 MCP 服务；只有执行 `hyperdu mcp` 时才启动服务。
 
-**运行 Windows / Linux 预构建二进制文件不需要 Rust。** 源码构建请使用较新的 stable Rust 和对应平台的构建工具。当前源码声明 core 最低1.82、GUI 最低1.92、CLI 最低1.88，并在 Linux / Windows CI 中逐项检查。此修正不会改写已发布 Beta 包的 manifest；安装公开包时请使用较新的 stable Rust。
+**运行 Windows / Linux 预构建二进制文件不需要 Rust。** 源码构建请使用较新的 stable Rust 和对应平台的构建工具。当前源码声明 core 最低1.82、GUI 最低1.92、CLI 最低1.88。此修正不会改写已发布 Beta 包的 manifest；安装公开包时请使用较新的 stable Rust。
 
 ## 与常规实现有什么不同？
 
@@ -182,9 +181,9 @@ winget 请通过 `winget search --id automationjp.HyperDU --exact` 检查实际�
 
 | OS | 当前验证与分发范围 |
 |---|---|
-| Windows | 原生 CI、NTFS fixture、CLI / GUI 分发 |
-| Linux | CI、CLI / GUI 分发、上方 ext4 基准测试 |
-| macOS | 存在 `getattrlistbulk` 实现，但不在当前 CI / Release 范围内。CLI 验证未完成，不保证 GUI 可用 |
+| Windows | 本地构建与测试、CLI / GUI 分发 |
+| Linux | 本地构建与测试、CLI / GUI 分发、上方 ext4 基准测试 |
+| macOS | 存在 `getattrlistbulk` 实现，但不在当前验证 / Release 范围内。CLI 验证未完成，不保证 GUI 可用 |
 
 Windows `--mft` 是实验性的手动选择路径，需要 NTFS 卷根目录、管理员权限和受支持的参数。必要读取或解析不完整时回退到普通枚举。**MFT 解析成功不代表统计结果与普通枚举完全一致。**[MFT 使用边界](docs/zh-CN/architecture.md)
 
@@ -210,7 +209,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run -p hyperdu -- --help
 ```
 
-[开发者指南](docs/developer-guide.md)介绍 crate 职责、Rust 集成、CI / 发布权限边界和按 feature 验证的方法。Tracy 和 Puffin 不能同时启用，不要把 `--all-features` 当作统一验证命令。
+[开发者指南](docs/developer-guide.md)介绍 crate 职责、Rust 集成、验证与发布现状和按 feature 验证的方法。Tracy 和 Puffin 不能同时启用，不要把 `--all-features` 当作统一验证命令。
 
 [架构](docs/zh-CN/architecture.md) · [环境设置](docs/zh-CN/setup.md) · [历史文档](docs/old/README.md) · [文档目录](docs/zh-CN/README.md)
 

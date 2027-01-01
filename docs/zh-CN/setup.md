@@ -24,7 +24,15 @@ Linux 请根据环境选择 x86_64 glibc、x86_64 musl 或 aarch64 glibc。GUI �
 | `hyperdu`（CLI + MCP） | 1.88 |
 | `hyperdu-gui` | 1.92 |
 
-CI 在 Linux / Windows 的6个条件下显式使用各编译器，为已提交 lockfile 的默认配置执行 `cargo check --locked --all-targets`。整个 workspace 包含 GUI，至少需要1.92。已发布 Beta 包的 manifest 不变，安装公开包及通常开发请使用较新的 stable Rust。
+目前没有自动 CI。修改依赖或 `rust-version` 后，请在 Linux 和 Windows 上手动执行以下命令，检查对象为已提交 lockfile 的默认配置。
+
+```bash
+cargo +1.82 check --locked --all-targets -p hyperdu-core
+cargo +1.88 check --locked --all-targets -p hyperdu
+cargo +1.92 check --locked --all-targets -p hyperdu-gui
+```
+
+整个 workspace 包含 GUI，至少需要1.92。已发布 Beta 包的 manifest 不变，安装公开包及通常开发请使用较新的 stable Rust。
 
 ```bash
 rustup toolchain install stable
@@ -58,11 +66,11 @@ sudo apt-get install -y build-essential pkg-config
 
 GUI 还需要 `egui` / `eframe` / `winit` 使用的 X11 / Wayland 开发库。包名因发行版而异；出现 native library error 时添加对应的开发包。
 
-打包和交叉编译与普通 CLI 构建不同。Release workflow 还使用 `musl-tools`、`gcc-aarch64-linux-gnu`、`mingw-w64`、`zip`、`jq`、`rpm` 等工具。
+打包和交叉编译与普通 CLI 构建不同。`scripts/package/` 中的脚本还使用 `musl-tools`、`gcc-aarch64-linux-gnu`、`mingw-w64`、`zip`、`jq`、`rpm` 等工具。
 
 ### macOS
 
-存在 `getattrlistbulk` 实现，但当前 CI 不验证该平台。原生 CLI 性能和兼容性尚未验证，GUI 也不是 Release 目标。
+存在 `getattrlistbulk` 实现，但目前未验证该平台。原生 CLI 性能和兼容性尚未验证，GUI 也不是 Release 目标。
 
 ## 4. 构建、运行与安装开发 checkout
 
@@ -113,6 +121,7 @@ Tracy 和 Puffin 不能同时启用，`--all-features` 不是有效的统一验�
 
 ```bash
 python3 scripts/lint/test_docs.py
+python3 scripts/lint/test_maintenance.py
 python3 scripts/package/test_supply_chain.py
 python3 scripts/package/test_registry.py
 ```

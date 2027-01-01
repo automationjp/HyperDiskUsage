@@ -24,7 +24,15 @@ For Linux, select x86_64 glibc, x86_64 musl, or aarch64 glibc to match the envir
 | `hyperdu` (CLI + MCP) | 1.88 |
 | `hyperdu-gui` | 1.92 |
 
-CI explicitly invokes each compiler on Linux and Windows (six conditions), using `cargo check --locked --all-targets` for the committed lockfile's default configuration. The full workspace requires at least 1.92 because it includes the GUI. Published beta manifests remain immutable. Use a recent stable Rust for published installations and ordinary development.
+There is no automated CI. After changing dependencies or a `rust-version`, run these manually on Linux and Windows; they cover the committed lockfile's default configuration.
+
+```bash
+cargo +1.82 check --locked --all-targets -p hyperdu-core
+cargo +1.88 check --locked --all-targets -p hyperdu
+cargo +1.92 check --locked --all-targets -p hyperdu-gui
+```
+
+The full workspace requires at least 1.92 because it includes the GUI. Published beta manifests remain immutable. Use a recent stable Rust for published installations and ordinary development.
 
 ```bash
 rustup toolchain install stable
@@ -58,11 +66,11 @@ sudo apt-get install -y build-essential pkg-config
 
 GUI builds also need X11 / Wayland development libraries used by `egui` / `eframe` / `winit`. Package names vary by distribution; add the corresponding development packages when native-library errors occur.
 
-Packaging and cross compilation are separate from ordinary CLI builds. The release workflow additionally uses tools such as `musl-tools`, `gcc-aarch64-linux-gnu`, `mingw-w64`, `zip`, `jq`, and `rpm`.
+Packaging and cross compilation are separate from ordinary CLI builds. The scripts in `scripts/package/` additionally use tools such as `musl-tools`, `gcc-aarch64-linux-gnu`, `mingw-w64`, `zip`, `jq`, and `rpm`.
 
 ### macOS
 
-The `getattrlistbulk` implementation exists, but is not tested by current CI. Native CLI performance and compatibility remain unverified; the GUI is not a release target.
+The `getattrlistbulk` implementation exists, but is not currently tested. Native CLI performance and compatibility remain unverified; the GUI is not a release target.
 
 ## 4. Build, run, and install a development checkout
 
@@ -113,6 +121,7 @@ Tracy and Puffin cannot be enabled simultaneously; `--all-features` is not a val
 
 ```bash
 python3 scripts/lint/test_docs.py
+python3 scripts/lint/test_maintenance.py
 python3 scripts/package/test_supply_chain.py
 python3 scripts/package/test_registry.py
 ```

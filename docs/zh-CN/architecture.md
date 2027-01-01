@@ -136,7 +136,7 @@ reader通过默认上限1MiB的原始字节窗口批量读取连续MFT记录。�
 
 reader在开始前、最多每256条记录、正常结束时检查进度和取消。记录数包含未使用的slot，与最终文件数或完成百分比不同。同步扩展记录读取不能保证立即中断。Interactive模式请求的MFT扫描成功后，通过 `BatchFallback(Mft)` 和 `BatchCompleted` 明确表示结果批量交付；这与MFT失败后回退到普通枚举是不同的情况。
 
-满足资格条件并成功解析，不代表在实时修改、ACL差异或未支持布局下均与目录枚举完全一致。受控只读NTFS fixture验证支持场景的目录行精确相等，并单独验证歧义硬链接回退。性能验证仍需分别记录实际使用的路径和集计差异。
+满足资格条件并成功解析，不代表在实时修改、ACL差异或未支持布局下均与目录枚举完全一致。受控只读NTFS fixture曾验证支持场景的目录行精确相等，并单独验证歧义硬链接回退。性能验证仍需分别记录实际使用的路径和集计差异。
 
 实现位置：[共用资格检查](../../hyperdu-core/src/platform/windows_impl/mod.rs)、[reader](../../hyperdu-core/src/platform/windows_impl/mft_reader.rs)、[原始字节窗口](../../hyperdu-core/src/platform/windows_impl/mft_reader/window.rs)、[ID集计](../../hyperdu-core/src/platform/windows_impl/mft_aggregate.rs)。
 
@@ -194,4 +194,4 @@ HyperDU 的 fast path 以不改变结果语义为前提。
 
 ## MFT namespace validation
 
-当前 MFT 源码拒绝无法解释的父引用、循环、重复及溢出，而不返回部分合计。磁盘名称计数包含 DOS 别名。跨目录或未解析的硬链接名回退到普通枚举；不跟随链接时跳过 symlink / junction，未知 provider reparse tag 或缺失 DATA 则拒绝 MFT。在只读受控 NTFS fixture 上分别检查目录行完全一致和歧义命名空间回退。这不保证实时修改、ACL 和未支持布局的全面一致，也不放宽既有容差。
+当前 MFT 源码拒绝无法解释的父引用、循环、重复及溢出，而不返回部分合计。磁盘名称计数包含 DOS 别名。跨目录或未解析的硬链接名回退到普通枚举；不跟随链接时跳过 symlink / junction，未知 provider reparse tag 或缺失 DATA 则拒绝 MFT。曾在只读受控 NTFS fixture 上分别检查目录行完全一致和歧义命名空间回退；该 fixture 仅限 GitHub Actions，目前不会自动运行。这不保证实时修改、ACL 和未支持布局的全面一致，也不放宽既有容差。
