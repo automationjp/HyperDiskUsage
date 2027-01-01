@@ -92,3 +92,35 @@ fn size_outranks_path() {
     let m = map_of(&[("/aaa", 1), ("/zzz", 100)]);
     assert_eq!(names(&top_by_physical(m, 0)), ["/zzz", "/aaa"]);
 }
+
+#[test]
+fn bounded_selection_matches_every_column_at_chunk_and_limit_boundaries() {
+    for tied in [true, false] {
+        let mut map = StatMap::default();
+        for i in 0..32771u64 {
+            map.insert(
+                PathBuf::from(format!("/資料/{i:04}")),
+                Stat {
+                    logical: i * 11,
+                    physical: if tied { 1 } else { (i * 31) % 103 },
+                    files: i + 1,
+                },
+            );
+        }
+        let full = top_by_physical(map.clone(), 0);
+        for limit in [1, 2, 7, 20, 128, 512, 513, 32770, 32771, usize::MAX] {
+            let selected = top_by_physical(map.clone(), limit);
+            assert_eq!(selected.len(), limit.min(map.len()));
+            for ((p, s), (expected, t)) in selected.iter().zip(&full) {
+                assert_eq!(p, expected);
+                assert_eq!(
+                    (s.files, s.logical, s.physical),
+                    (t.files, t.logical, t.physical)
+                );
+            }
+            if limit > 1 && limit <= map.len() / 64 {
+                assert!(selected.capacity() <= 2 * limit);
+            }
+        }
+    }
+}
