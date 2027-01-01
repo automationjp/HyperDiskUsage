@@ -114,12 +114,17 @@ pub fn scan_volume_via_mft(root: &std::path::Path, opt: &crate::Options) -> Opti
     let diag_runs = reader.run_count();
     let diag_clusters = reader.mft_clusters();
     let mut last_progress = 0;
-    if let Some(c) = &opt.progress_counters {
-        c.mft_records_total
-            .store(reader.record_count(), std::sync::atomic::Ordering::Relaxed);
-    }
-    let entries = reader
-        .entries_with_control(|progress| report_mft_progress(opt, &mut last_progress, progress))?;
+    let record_count = reader.record_count();
+    let mut attempt = opt
+        .progress_counters
+        .as_deref()
+        .map(|c| MftAttempt::new(c, record_count));
+    let entries = reader.entries_with_control(|progress| {
+        if let Some(attempt) = &mut attempt {
+            attempt.update(progress.records);
+        }
+        report_mft_progress(opt, &mut last_progress, progress)
+    })?;
     if !reader.is_complete() {
         log::warn!("MFT DATA extents incomplete or inconsistent; declining MFT result");
         if std::env::var_os("HYPERDU_MFT_DIAG").is_some() {
@@ -127,7 +132,6 @@ pub fn scan_volume_via_mft(root: &std::path::Path, opt: &crate::Options) -> Opti
         }
         return None;
     }
-    let record_count = reader.record_count();
     drop(reader);
     if opt.cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -227,7 +231,60 @@ pub fn scan_volume_via_mft(root: &std::path::Path, opt: &crate::Options) -> Opti
         );
     }
 
+    if let Some(attempt) = &mut attempt {
+        attempt.accepted = true;
+    }
     Some(map)
+}
+
+// The CLI prefers MFT progress whenever its denominator is nonzero. Revoke
+// this attempt's contribution on every rejection/cancellation, without
+// clearing another volume's counters when scan_roots runs them concurrently.
+#[cfg(target_env = "msvc")]
+struct MftAttempt<'a> {
+    counters: &'a crate::ProgressCounters,
+    total: u64,
+    reported: u64,
+    accepted: bool,
+}
+
+#[cfg(target_env = "msvc")]
+impl<'a> MftAttempt<'a> {
+    fn new(counters: &'a crate::ProgressCounters, total: u64) -> Self {
+        use std::sync::atomic::Ordering;
+        counters
+            .mft_records_total
+            .fetch_add(total, Ordering::Relaxed);
+        Self {
+            counters,
+            total,
+            reported: 0,
+            accepted: false,
+        }
+    }
+
+    fn update(&mut self, records: u64) {
+        use std::sync::atomic::Ordering;
+        self.counters
+            .mft_records
+            .fetch_add(records - self.reported, Ordering::Relaxed);
+        self.reported = records;
+    }
+}
+
+#[cfg(target_env = "msvc")]
+impl Drop for MftAttempt<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if !self.accepted {
+            self.counters
+                .mft_records
+                .fetch_sub(self.reported, Ordering::Relaxed);
+            self.counters
+                .mft_records_total
+                .fetch_sub(self.total, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(target_env = "msvc")]
@@ -239,9 +296,6 @@ fn report_mft_progress(
     use std::sync::atomic::Ordering;
     if opt.cancel.load(Ordering::Relaxed) {
         return false;
-    }
-    if let Some(c) = &opt.progress_counters {
-        c.mft_records.store(progress.records, Ordering::Relaxed);
     }
     if let (Some(bucket), Some(previous)) = (
         progress.files.checked_div(opt.progress_every),
@@ -264,6 +318,32 @@ mod mft_progress_tests {
     use std::sync::{atomic::Ordering, Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn fallback_withdraws_only_the_rejected_volumes_progress() {
+        let c = crate::ProgressCounters::default();
+        let mut first = MftAttempt::new(&c, 1024);
+        first.update(256);
+        {
+            let mut other = MftAttempt::new(&c, 2048);
+            other.update(256);
+            other.update(512);
+            assert_eq!(c.mft_records.load(Ordering::Relaxed), 768);
+            assert_eq!(c.mft_records_total.load(Ordering::Relaxed), 3072);
+        }
+        assert_eq!(c.mft_records.load(Ordering::Relaxed), 256);
+        assert_eq!(c.mft_records_total.load(Ordering::Relaxed), 1024);
+        drop(first);
+        assert_eq!(c.mft_records.load(Ordering::Relaxed), 0);
+        assert_eq!(c.mft_records_total.load(Ordering::Relaxed), 0);
+
+        let mut success = MftAttempt::new(&c, 1024);
+        success.update(1008);
+        success.accepted = true;
+        drop(success);
+        assert_eq!(c.mft_records.load(Ordering::Relaxed), 1008);
+        assert_eq!(c.mft_records_total.load(Ordering::Relaxed), 1024);
+    }
 
     #[test]
     fn progress_threshold_initial_final_and_disabled_callbacks() {

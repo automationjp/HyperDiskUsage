@@ -91,6 +91,59 @@ mod progress_tests {
     }
 
     #[test]
+    fn unresolved_mft_runs_never_start_a_user_record_read() {
+        let mut source = fixture(32);
+        let start = MFT_LCN as usize * CLUSTER;
+        source.volume.0[start..start + RECORD]
+            .copy_from_slice(&mft_record_with_extensions(8, &[99]));
+        let mut reader = MftReader::open(source).unwrap();
+        assert!(!reader.is_complete());
+        let before = reader.source.calls;
+        let entries = reader.entries_with_control(|p| {
+            assert_eq!(p, ReadProgress::default());
+            true
+        });
+        assert!(entries.unwrap().is_empty());
+        assert_eq!(reader.source.calls, before);
+    }
+
+    #[test]
+    fn required_failure_does_not_read_later_windows_or_report_completion() {
+        let mut source = fixture(4096);
+        // Fail after the first progress tick but still in the first 1 MiB window.
+        let bad_record = 16 + 300;
+        source.volume.0[MFT_LCN as usize * CLUSTER + bad_record * RECORD + RECORD - 2] ^= 1;
+        let mut reader = MftReader::open(source).unwrap();
+        let mut notifications = Vec::new();
+        let prefix = reader
+            .entries_with_control(|p| {
+                notifications.push(p);
+                true
+            })
+            .unwrap();
+        assert_eq!(reader.source.calls, 3, "bootstrap and one window only");
+        assert_eq!(prefix.len(), 300);
+        assert!(!reader.is_complete());
+        assert_eq!(notifications.len(), 2);
+        assert_eq!(notifications[1].records, 256);
+        assert!(notifications.iter().all(|p| !p.finished));
+    }
+
+    #[test]
+    fn inactive_and_zero_slots_do_not_hide_later_files() {
+        let records = vec![
+            blank_record(0, 0),
+            vec![0; RECORD],
+            file_record(ROOT_RECORD, "after", 4096, 10, 1),
+        ];
+        let mut reader = MftReader::open(volume(with_metadata_records(records, 5))).unwrap();
+        let entries = reader.entries();
+        assert!(reader.is_complete());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "after");
+    }
+
+    #[test]
     fn final_file_count_excludes_directories_and_no_success_follows_corruption() {
         let valid = vec![
             dir_record(ROOT_RECORD, "dir"),
