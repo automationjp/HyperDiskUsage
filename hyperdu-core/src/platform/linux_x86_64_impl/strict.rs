@@ -34,6 +34,7 @@ pub(super) struct Query {
     pub strict: bool,
     mask: u32,
     flags: libc::c_int,
+    scratch: libc::statx,
 }
 
 impl Query {
@@ -59,16 +60,25 @@ impl Query {
             strict,
             mask,
             flags,
+            // SAFETY: statx consists of integer fields. Initialize once per
+            // private query, including fields a filesystem may omit.
+            scratch: unsafe { std::mem::zeroed() },
         }
     }
 
     #[inline]
-    pub fn metadata(&self, fd: libc::c_int, name: &CStr) -> io::Result<Metadata> {
-        // SAFETY: statx contains only integers. The descriptor belongs to
-        // this directory and name is a live, NUL-terminated entry.
-        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statx(fd, name.as_ptr(), self.flags, self.mask, &mut stx) };
-        statx_or_fstatat(fd, name, self.flags, self.mask, (rc == 0).then_some(&stx))
+    pub fn metadata(&mut self, fd: libc::c_int, name: &CStr) -> io::Result<Metadata> {
+        // SAFETY: name lives through the call and the output is exclusively
+        // borrowed. Never consult the previous reply after a failed syscall.
+        let rc =
+            unsafe { libc::statx(fd, name.as_ptr(), self.flags, self.mask, &mut self.scratch) };
+        statx_or_fstatat(
+            fd,
+            name,
+            self.flags,
+            self.mask,
+            (rc == 0).then_some(&self.scratch),
+        )
     }
 }
 
@@ -81,6 +91,7 @@ fn flags(follow_links: bool) -> libc::c_int {
         }
 }
 
+#[inline]
 fn statx_or_fstatat(
     fd: libc::c_int,
     name: &CStr,
@@ -100,6 +111,11 @@ fn statx_or_fstatat(
             });
         }
     }
+    fallback(fd, name, flags)
+}
+
+#[cold]
+fn fallback(fd: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<Metadata> {
     // The fallback must preserve follow policy, inode identity and allocated
     // blocks. Using logical length here would overcount sparse files.
     // SAFETY: libc::stat is a C integer-only output structure; zero is valid.
@@ -131,6 +147,35 @@ mod tests {
     use std::{ffi::CString, fs, os::unix::fs::symlink};
 
     use super::*;
+
+    #[test]
+    fn reused_query_never_reports_a_previous_entry_on_failure() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("first"), b"first").unwrap();
+        fs::hard_link(dir.path().join("first"), dir.path().join("alias")).unwrap();
+        fs::write(dir.path().join("next"), b"x").unwrap();
+        let handle = fs::File::open(dir.path()).unwrap();
+        let fd = handle.as_raw_fd();
+        for mode in [
+            crate::Options::default().compat_mode,
+            crate::CompatMode::GnuStrict,
+        ] {
+            let mut q = Query::new(&crate::Options {
+                compat_mode: mode,
+                count_hardlinks: false,
+                ..Default::default()
+            });
+            let first = q.metadata(fd, c"first").unwrap();
+            assert_eq!((first.logical, first.nlink), (5, 2));
+            assert!(
+                matches!(q.metadata(fd, c"missing"), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            );
+            let next = q.metadata(fd, c"next").unwrap();
+            assert_eq!((next.logical, next.nlink), (1, 1));
+            assert_ne!(first.ino, next.ino);
+        }
+    }
 
     #[test]
     fn normal_query_falls_back_only_for_fields_used_by_this_scan() {
