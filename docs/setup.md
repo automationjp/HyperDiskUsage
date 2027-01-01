@@ -24,7 +24,15 @@ Linuxはx86_64 glibc、x86_64 musl、aarch64 glibcから環境に合う配布物
 | `hyperdu`（CLI + MCP） | 1.88 |
 | `hyperdu-gui` | 1.92 |
 
-Linux / Windowsの6条件で、各コンパイラを明示して `cargo check --locked --all-targets` を実行します。対象はコミット済みlockfileのdefault構成です。workspace全体はGUIを含むため1.92以上が必要です。公開済みベータ版の古いmanifestは変更されません。公開版の導入・通常開発には新しいstable Rustを使用してください。
+自動CIはないため、依存や `rust-version` を変えたときはLinuxとWindowsで次を手動実行します。対象はコミット済みlockfileのdefault構成です。
+
+```bash
+cargo +1.82 check --locked --all-targets -p hyperdu-core
+cargo +1.88 check --locked --all-targets -p hyperdu
+cargo +1.92 check --locked --all-targets -p hyperdu-gui
+```
+
+workspace全体はGUIを含むため1.92以上が必要です。公開済みベータ版の古いmanifestは変更されません。公開版の導入・通常開発には新しいstable Rustを使用してください。
 
 ```bash
 rustup toolchain install stable
@@ -58,11 +66,11 @@ sudo apt-get install -y build-essential pkg-config
 
 GUIは `egui` / `eframe` / `winit` が使うX11 / Waylandの開発ライブラリも必要です。パッケージ名はディストリビューションによって異なり、native library errorにはその環境の開発パッケージを追加します。
 
-配布パッケージやcross buildは通常のCLIビルドとは別で、release workflowでは `musl-tools`、`gcc-aarch64-linux-gnu`、`mingw-w64`、`zip`、`jq`、`rpm` なども使います。
+配布パッケージやcross buildは通常のCLIビルドとは別で、`scripts/package/` のスクリプトでは `musl-tools`、`gcc-aarch64-linux-gnu`、`mingw-w64`、`zip`、`jq`、`rpm` なども使います。
 
 ### macOS
 
-`getattrlistbulk` の実装はありますが、現行CIでは検証していません。CLIの実機性能・互換性は未検証で、GUIはRelease対象外です。
+`getattrlistbulk` の実装はありますが、現在は検証していません。CLIの実機性能・互換性は未検証で、GUIはRelease対象外です。
 
 ## 4. ビルド・起動・開発版のインストール
 
@@ -113,6 +121,7 @@ TracyとPuffinは同時に有効化できません。`--all-features` は正し�
 
 ```bash
 python3 scripts/lint/test_docs.py
+python3 scripts/lint/test_maintenance.py
 python3 scripts/package/test_supply_chain.py
 python3 scripts/package/test_registry.py
 ```

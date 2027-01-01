@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Say out loud what the release actually contains.
 #
-# Every packaging step in .github/workflows/release.yml is allowed to fail, and
+# Every packaging step in the former release workflow was allowed to fail, and
 # for v0.5.0-beta.2 three of them did: the snap could not find Cargo.toml, the
 # rpm manifest had two fields of the wrong TOML type, and the AppImage ran
 # before linuxdeploy had been downloaded. The job was green, the release

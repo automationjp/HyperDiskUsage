@@ -5,7 +5,6 @@
 > **「何がディスクを埋めているか」を、人にもアプリにも、同じエンジンで。**
 > OS固有のメタデータ取得と並列走査を組み合わせた、Rust製のディスク使用量アナライザーです。CLIで調べ、GUIで掘り下げ、MCPでAIエージェントへ構造化データを渡せます。
 
-[![CI](https://github.com/automationjp/HyperDiskUsage/actions/workflows/ci.yml/badge.svg)](https://github.com/automationjp/HyperDiskUsage/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/hyperdu.svg)](https://crates.io/crates/hyperdu)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -22,7 +21,7 @@ hyperdu . --top 20
 
 クレート名もコマンド名も **`hyperdu`** です。旧名 `hyperdu-cli` ではありません。CLIとMCPサーバを一緒にインストールし、MCPは `hyperdu mcp` を実行したときだけ起動します。
 
-実行だけなら、ReleaseのWindows / Linux向けバイナリを使えます。**配布済みバイナリの実行にRustは不要**です。ソースビルドにはOSのビルドツールと新しいstable Rustを使ってください。現在のソースの最低Rust版はcoreが1.82、GUIが1.92、CLIが1.88です。各版をLinux / Windows CIで確認します。公開済みベータ版に同梱された古いmanifestは書き換わらないため、公開版のソース導入には新しいstable Rustを使用してください。
+実行だけなら、ReleaseのWindows / Linux向けバイナリを使えます。**配布済みバイナリの実行にRustは不要**です。ソースビルドにはOSのビルドツールと新しいstable Rustを使ってください。現在のソースの最低Rust版はcoreが1.82、GUIが1.92、CLIが1.88です。公開済みベータ版に同梱された古いmanifestは書き換わらないため、公開版のソース導入には新しいstable Rustを使用してください。
 
 ## 従来の調べ方と、何が違うのか
 
@@ -184,9 +183,9 @@ wingetは、このリポジトリのmanifestだけを根拠に登録済みとは
 
 | OS | 現行の検証・提供範囲 |
 |---|---|
-| Windows | ネイティブCI、NTFS fixture、CLI / GUIの配布 |
-| Linux | CI、CLI / GUIの配布、上記ext4ベンチマーク |
-| macOS | `getattrlistbulk` の実装あり。ただし現行CI・Release対象外。CLIの検証は未完了で、GUIの利用を保証しない |
+| Windows | 手元でのビルド・テスト、CLI / GUIの配布 |
+| Linux | 手元でのビルド・テスト、CLI / GUIの配布、上記ext4ベンチマーク |
+| macOS | `getattrlistbulk` の実装あり。ただし現行の検証・Release対象外。CLIの検証は未完了で、GUIの利用を保証しない |
 
 Windowsの `--mft` はNTFSボリュームルート・管理者権限・対応オプションなどの条件を要する実験的な任意経路です。必要な読み取りや解析が不完全なら通常列挙へ戻ります。ただし**MFTに成功したことは通常列挙との完全一致の証明ではありません**。[MFTの利用条件と限界](docs/architecture.md#optional-mft-path)
 
@@ -212,7 +211,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run -p hyperdu -- --help
 ```
 
-クレート構成、Rust APIの組み込み例、CI・配布の権限分離、機能別の検証コマンドは[開発者ガイド](docs/developer-guide.md)にまとめています。TracyとPuffinは同時に有効化できないため、`--all-features` を一括の検証コマンドにしないでください。
+クレート構成、Rust APIの組み込み例、検証・配布の現状、機能別の検証コマンドは[開発者ガイド](docs/developer-guide.md)にまとめています。TracyとPuffinは同時に有効化できないため、`--all-features` を一括の検証コマンドにしないでください。
 
 [詳細アーキテクチャ](docs/architecture.md) · [環境別セットアップ](docs/setup.md) · [旧設計・履歴](docs/old/README.md) · [全ドキュメント](docs/README.md)
 

@@ -50,7 +50,7 @@ Top 3 under D:\data (physical desc):
 
 ## Mechanism and boundaries
 
-Windows `NtQueryDirectoryFile` batches names, allocation sizes, file IDs, and other metadata to reduce additional file opens. Linux uses `getdents64` plus `statx` and processes required metadata reads in parallel. Per-worker LIFO queues and work stealing distribute work across uneven trees. The macOS `getattrlistbulk` implementation is not currently covered by CI or release builds.
+Windows `NtQueryDirectoryFile` batches names, allocation sizes, file IDs, and other metadata to reduce additional file opens. Linux uses `getdents64` plus `statx` and processes required metadata reads in parallel. Per-worker LIFO queues and work stealing distribute work across uneven trees. The macOS `getattrlistbulk` implementation is not currently covered by verification or release builds.
 
 `--mft` is an experimental, conditional Windows NTFS path. Incomplete required reads or parsing fall back to normal enumeration; successful parsing does not guarantee complete accounting parity. HyperDU also does not implement every GNU / POSIX `du` option. [Comparison and limitations](../README.en.md)
 

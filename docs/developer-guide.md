@@ -28,7 +28,7 @@ HyperDUは、ディスク容量調査のための**再利用可能な走査エ�
 
 典型的な実装ではディレクトリから名前を列挙し、それぞれのファイルのサイズを問い合わせます。HyperDUのWindows経路は `NtQueryDirectoryFile` の列挙結果から、名前・サイズ・割当サイズ・file IDをまとめて受け取り、追加のファイルオープンを減らします。
 
-Linuxは `getdents64` によるディレクトリエントリ取得と `statx` によるメタデータ取得を組み合わせます。**正確なサイズのために必要なI/Oまで不要になる方式ではありません。** ディレクトリ列挙の効率と並列スケジューリングを合わせて考えます。macOS用の `getattrlistbulk` 実装はありますが、現行CI・Releaseには含まれていません。
+Linuxは `getdents64` によるディレクトリエントリ取得と `statx` によるメタデータ取得を組み合わせます。**正確なサイズのために必要なI/Oまで不要になる方式ではありません。** ディレクトリ列挙の効率と並列スケジューリングを合わせて考えます。macOS用の `getattrlistbulk` 実装はありますが、現行の検証・Releaseには含まれていません。
 
 これはAPIと設計パターンの比較です。すべての競合製品が個別取得だけを使っている、あるいは各最適化の効果を単独の倍率で実証した、という意味ではありません。実際の速度差には、ファイル数、木の形、キャッシュ、ストレージ、集計方法が影響します。
 
@@ -98,12 +98,12 @@ Agent SkillはCLIを使った手順であり、MCPサーバを動かさずに利
 | MFT | Windows MSVC・NTFSボリュームルート・管理者権限・対応条件が必要な任意経路。成功しても通常列挙との完全一致を保証しない |
 | MFTとInteractive | MFT成功時は `BatchFallback(Mft)` と `BatchCompleted` で一括配送を明示。MFT失敗から通常列挙へ戻る動作とは別 |
 | Linux index | `refresh` が保存値を更新し、`show` は保存値を `stale` として読む。自動追従watcherではない |
-| macOS | 実装の存在と検証・配布を区別。現行CIとReleaseはWindows / Linux |
-| 最低Rust版 | 現行ソースはcore 1.82、GUI 1.92、CLI 1.88。各最低版でlocked default構成の全ターゲットをLinux / Windows CIで確認 |
+| macOS | 実装の存在と検証・配布を区別。現行の検証とReleaseはWindows / Linux |
+| 最低Rust版 | 現行ソースはcore 1.82、GUI 1.92、CLI 1.88。宣言値であり、自動では確認していない |
 
-現在のmanifestはcore 1.82、GUI 1.92、CLI 1.88に整合させています。`.github/workflows/regression.yml` はこの3版とLinux / Windowsの6条件で `cargo check --locked --all-targets` を実行します。対象はコミット済みlockfileのdefault構成で、未検証のoptional featureや将来の依存更新まで一括保証するものではありません。公開済みベータ版のmanifestは不変です。
+現在のmanifestはcore 1.82、GUI 1.92、CLI 1.88に整合させています。自動CIはないため、依存や `rust-version` を変えたときは[セットアップ](setup.md)のコマンドをLinuxとWindowsで手動実行します。対象はコミット済みlockfileのdefault構成で、未検証のoptional featureや将来の依存更新まで一括保証するものではありません。公開済みベータ版のmanifestは不変です。
 
-現行ソースのMFTは、説明できない親参照・循環・重複・オーバーフローを部分結果にしません。DOS別名を含む名前数を確認し、複数フォルダにまたがるハードリンクや未解決の名前は通常列挙へ戻します。リンク非追従ではsymlink / junctionを除外し、WOF・クラウドなど未知のreparse tagや欠損DATAはMFTを不採用にします。制御した読み取り専用NTFS fixtureで全ディレクトリ行の完全一致と、曖昧な名前空間でのfallbackを別々に検証します。live volumeの変更・ACL・未対応レイアウトまで完全一致を保証するものではなく、既存の許容差を広げる変更でもありません。
+現行ソースのMFTは、説明できない親参照・循環・重複・オーバーフローを部分結果にしません。DOS別名を含む名前数を確認し、複数フォルダにまたがるハードリンクや未解決の名前は通常列挙へ戻します。リンク非追従ではsymlink / junctionを除外し、WOF・クラウドなど未知のreparse tagや欠損DATAはMFTを不採用にします。制御した読み取り専用NTFS fixtureで全ディレクトリ行の完全一致と、曖昧な名前空間でのfallbackを別々に検証しました。このfixture（`scripts/dev/ntfs_fixture.ps1`）はGitHub Actions専用で、現在は自動実行されません。live volumeの変更・ACL・未対応レイアウトまで完全一致を保証するものではなく、既存の許容差を広げる変更でもありません。
 
 ## 7. 変更を検証する
 
@@ -115,21 +115,25 @@ cargo test --workspace --locked
 cargo test --workspace --locked --features hyperdu-core/rayon-par,hyperdu-core/rayon-inner,hyperdu-core/simd-prefetch
 cargo check --workspace --locked --features hyperdu-core/prof-tracy
 cargo check --workspace --locked --features hyperdu-core/prof-puffin
+python3 scripts/lint/test_docs.py
+python3 scripts/lint/test_maintenance.py
 python3 scripts/package/test_supply_chain.py
 python3 scripts/package/test_registry.py
 ```
 
-PythonテストにはPyYAMLが必要です。TracyとPuffinは同時に有効化せず、`--all-features` を使わないでください。OS固有の経路はそのOSで検証します。Linux上のテスト成功だけでWindowsのMFTやGUIの描画を検証済みとは扱いません。
+`test_docs.py` にはPyYAMLが必要です。WindowsではGit Bashから実行してください。TracyとPuffinは同時に有効化せず、`--all-features` を使わないでください。OS固有の経路はそのOSで検証します。Linux上のテスト成功だけでWindowsのMFTやGUIの描画を検証済みとは扱いません。
 
 性能変更は[ベンチマーク手順](benchmarks.md)に従い、集計の一致を先に確認します。報告にはコミット、OS / ファイルシステム、ハードウェア、データセット、cache条件、logical / allocated、試行回数、timeoutを残してください。
 
-## 8. CI・リリースとドキュメントの更新
+## 8. 検証・リリースとドキュメントの更新
 
-通常CIはビルド、テスト、オフラインの供給網回帰テストに加え、公開しない状態で `cargo package --workspace --locked` と公開リクエストデータ生成を確認します。
+GitHub Actionsのワークフローは2026-12-29にすべて廃止しました。pushやタグで自動実行される検証・配布・サイト公開はありません。
 
-Releaseのcrates.io経路は [`registry.yml`](../.github/workflows/registry.yml) に分離しています。secretのないrunnerでパッケージを検証し、別runnerが同一runのartifactをデータとして読み、固定のレジストリAPIへ送ります。公開runnerはcheckout、Cargoビルド、artifact内コードの実行を行いません。既存版はチェックサム一致と非yankを確認し、通信エラーを「未公開」と誤判定しません。
+- **検証**：`bash scripts/dev/setup_hooks.sh` で有効にするpre-pushフックが `scripts/lint/all.sh` を実行します。テストは含まれないため、前節のコマンドを手動で実行し、結果をPRに書きます。
+- **GitHub Release**：タグのpushだけでは成果物は作られません。`scripts/release/tag.sh vX.Y.Z --publish-local` は実行した環境でLinux向け成果物を作り、`gh` でReleaseへ登録します。Windows向けは `scripts/package/release.ps1` で別に作ります。
+- **crates.io**：自動公開の経路はありません。`scripts/package/prepare_registry.py` は検証済み `.crate` から公開リクエストのデータを作るだけで、送信しません。公開順は `hyperdu-core`、`hyperdu`、`hyperdu-gui` です。
 
-この経路のオフラインテスト・パッケージ生成成功と、実際のレジストリ公開成功は別の証拠です。PRを検証するためだけに新しい版を公開しないでください。
+オフラインテスト・パッケージ生成の成功と、実際のレジストリ公開成功は別の証拠です。PRを検証するためだけに新しい版を公開しないでください。
 
 ドキュメント更新では、次の3つの時点を分けます。
 

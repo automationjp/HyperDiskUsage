@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # HyperDiskUsage release helper
-# - Tags current HEAD (vX.Y.Y) and pushes to origin to trigger GitHub Actions
-# - Optional: build local artifacts and publish a GitHub Release via gh (no CI)
+# - Tags current HEAD (vX.Y.Z) and pushes to origin. Nothing builds from the tag:
+#   the GitHub Actions workflows were removed.
+# - Optional: build local artifacts and publish a GitHub Release via gh
 
 usage() {
   cat <<USAGE
@@ -13,16 +14,16 @@ Options:
   --no-lint           Skip running scripts/lint/run.sh before tagging
   --force-tag         Delete remote tag if it already exists, then re-create
   --push-branch BR    Push this branch (default: current)
-  --publish-local     Build artifacts locally and publish with gh (skip CI)
+  --publish-local     Build artifacts locally and publish with gh
   --targets LIST      Targets for local packaging (default: linux-gnu,linux-musl,linux-aarch64)
   --cpu-flavors LIST  CPU flavors for local packaging (default: generic)
   --notes FILE        Release notes file for gh release (local publish)
   -h, --help          Show this help
 
 Examples:
-  $(basename "$0") v0.0.1                   # tag + push -> CI builds + release
-  $(basename "$0") v0.0.1 --force-tag       # re-tag and re-trigger CI
-  $(basename "$0") v0.0.1 --publish-local   # build + gh release (no CI)
+  $(basename "$0") v0.0.1                   # tag + push only, no build
+  $(basename "$0") v0.0.1 --force-tag       # replace an existing tag
+  $(basename "$0") v0.0.1 --publish-local   # build + gh release
 USAGE
 }
 
@@ -30,7 +31,7 @@ if [[ $# -lt 1 ]]; then usage; exit 1; fi
 
 TAG="$1"; shift || true
 # SemVer, including a pre-release suffix. The old pattern ended at the patch
-# number, so this helper rejected v0.5.0-beta.2 while release.yml accepted it.
+# number, so this helper rejected v0.5.0-beta.2.
 [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] ||
   { echo "error: tag must be like vX.Y.Z or vX.Y.Z-prerelease" >&2; exit 1; }
 
@@ -151,7 +152,7 @@ if [[ $PUBLISH_LOCAL -eq 1 ]]; then
   exit 0
 fi
 
-echo "==> Tag + push (CI-triggered release)"
+echo "==> Tag + push (no build)"
 git fetch --tags origin
 if git ls-remote --tags origin | grep -q "refs/tags/$TAG$"; then
   if [[ $FORCE_TAG -eq 1 ]]; then
@@ -181,4 +182,4 @@ else
   git push origin "$BRANCH"
 fi
 git push --no-verify origin "$TAG"
-echo "OK: pushed $TAG (branch=$BRANCH). GitHub Actions will build and publish assets."
+echo "OK: pushed $TAG (branch=$BRANCH). No assets were built; use --publish-local for that."

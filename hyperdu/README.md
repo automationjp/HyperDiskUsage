@@ -50,7 +50,7 @@ Top 3 under D:\data (physical desc):
 
 ## 仕組みと使い分け
 
-Windowsは `NtQueryDirectoryFile` で名前・割当サイズ・file IDなどをまとめて取得し、追加のファイルオープンを減らします。Linuxは `getdents64` と `statx` を使い、必要なメタデータ取得を並列に処理します。ワーカーごとのLIFOキューとwork stealingで、偏った木へ仕事を配ります。macOS用の `getattrlistbulk` 実装はありますが、現行CI・Releaseの対象ではありません。
+Windowsは `NtQueryDirectoryFile` で名前・割当サイズ・file IDなどをまとめて取得し、追加のファイルオープンを減らします。Linuxは `getdents64` と `statx` を使い、必要なメタデータ取得を並列に処理します。ワーカーごとのLIFOキューとwork stealingで、偏った木へ仕事を配ります。macOS用の `getattrlistbulk` 実装はありますが、現行の検証・Releaseの対象ではありません。
 
 `--mft` は条件付きの実験的なWindows NTFS経路です。不完全な必須読み取りや解析では通常列挙へ戻りますが、成功時の完全な集計一致まで保証しません。GNU / POSIX `du` の全オプション互換でもありません。[比較と制限](../README.md)
 
