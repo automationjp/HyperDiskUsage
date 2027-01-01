@@ -1053,7 +1053,7 @@ pub fn scan_directory(root: impl AsRef<Path>, opt: &Options) -> Result<StatMap> 
     scan_directory_with(root, opt, scanner)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn single_worker_native_scan_matches_threaded_results_and_keeps_callbacks_off_caller() {
     let dir = tempfile::tempdir().unwrap();

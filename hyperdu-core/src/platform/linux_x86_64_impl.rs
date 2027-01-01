@@ -3,9 +3,7 @@ use std::{
     sync::atomic::Ordering,
 };
 
-#[cfg(not(target_env = "musl"))]
 mod batch;
-#[cfg(not(target_env = "musl"))]
 mod strict;
 mod yield_read;
 
@@ -23,16 +21,11 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     let depth = dctx.depth;
     let resume = dctx.resume;
     let opt = ctx.options;
-    #[cfg(not(target_env = "musl"))]
     if let Some(batch) = dctx.batch {
         return batch::process_batch(ctx, dctx, batch, map);
     }
-    #[cfg(not(target_env = "musl"))]
     let mut query = strict::Query::new(opt);
-    #[cfg(not(target_env = "musl"))]
     let strict_accounting = query.strict;
-    #[cfg(target_env = "musl")]
-    let strict_accounting = false;
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
     const SYS_GETDENTS64: libc::c_long = 217; // x86_64
@@ -51,7 +44,7 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     let directory = unsafe { OwnedFd::from_raw_fd(fd) };
     let fd = directory.as_raw_fd();
     // Decide about this directory from its own descriptor rather than from a
-    // `statx` the parent issued on its behalf. One `fstat` answers both
+    // lookup the parent issued on its behalf. One `fstat` answers both
     // questions, the identity is the real one even when we arrived through a
     // symlink, and the scan root is covered like any other directory. When
     // Strict accounting also needs its allocated blocks; otherwise, when no
@@ -114,7 +107,7 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     }
     // Progress is accounted once per directory. Touching the shared counter and
     // building a PathBuf for every file costs more than the scan itself once the
-    // sizes come from a cheap `statx`.
+    // sizes come from cheap descriptor-relative lookups.
     let mut counted = crate::platform::linux_helpers::FileCounter::new(opt);
     let mut filter_path =
         (!should_fast_exclude(opt)).then(|| crate::platform::linux_helpers::FilterPath::new(dir));
@@ -122,9 +115,7 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
     let mut processed: usize = 0;
     let mut previous_read = None;
     // Regular files of a large directory go to other workers, see `batch`.
-    #[cfg(not(target_env = "musl"))]
     let mut pending = batch::Pending::new();
-    #[cfg(not(target_env = "musl"))]
     let share = opt.threads > 1 && opt.io_profile != crate::IoProfile::Gentle;
     let approx_files = !opt.compute_physical && opt.approximate_sizes && opt.min_file_size == 0;
     'read: while !opt.cancel.load(Ordering::Relaxed) {
@@ -213,13 +204,10 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
             }
 
             let dtype = d_type;
-            #[cfg(not(target_env = "musl"))]
             let defer = share
                 && processed >= batch::LARGE_AFTER
                 && dtype == libc::DT_REG
                 && (strict_accounting || !approx_files);
-            #[cfg(target_env = "musl")]
-            let defer = false;
             let is_dir_hint = dtype == libc::DT_DIR;
             let is_lnk = dtype == libc::DT_LNK;
 
@@ -235,7 +223,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
             }
 
             if defer {
-                #[cfg(not(target_env = "musl"))]
                 pending.push(ctx, dctx, fd, stat_cur, name_slice);
             } else if is_dir_hint {
                 // Identity, filesystem boundary and directory blocks are
@@ -247,25 +234,7 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
                 update_file_stats(stat_cur, 4096, 4096);
                 counted.record(name_slice, 4096, 4096);
             } else {
-                #[cfg(not(target_env = "musl"))]
                 account_entry(ctx, dctx, fd, &mut query, name, stat_cur, &mut counted);
-                #[cfg(target_env = "musl")]
-                {
-                    let child_path = dir.join(std::ffi::OsStr::from_bytes(name_slice));
-                    if let Ok(md) = std::fs::symlink_metadata(&child_path) {
-                        if md.file_type().is_dir() {
-                            if opt.prune_depth == 0 || depth < opt.prune_depth {
-                                ctx.enqueue_dir(child_path, depth + 1);
-                            }
-                        } else if md.file_type().is_file() {
-                            let logical = md.len();
-                            if logical >= opt.min_file_size {
-                                update_file_stats(stat_cur, logical, logical);
-                                counted.record(name_slice, logical, logical);
-                            }
-                        }
-                    }
-                }
             }
 
             bpos += d_reclen;
@@ -276,7 +245,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
             }
             if yield_every > 0 && processed % yield_every == 0 {
                 // Enqueue continuation from current offset and stop to let other threads proceed
-                #[cfg(not(target_env = "musl"))]
                 pending.flush(ctx, dctx, fd, stat_cur);
                 counted.flush(ctx, opt, dir);
                 if !opt.cancel.load(Ordering::Relaxed) {
@@ -286,7 +254,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
             }
         }
     }
-    #[cfg(not(target_env = "musl"))]
     pending.flush(ctx, dctx, fd, stat_cur);
     counted.flush(ctx, opt, dir);
 }
@@ -294,7 +261,6 @@ pub fn process_dir(ctx: &ScanContext, dctx: &DirContext, map: &mut StatMap) {
 /// Metadata policy shared by the enumerator, stolen batches and overflow
 /// batches. In particular a failed lookup must mark the scan as incomplete
 /// so index refresh cannot silently replace a complete snapshot.
-#[cfg(not(target_env = "musl"))]
 #[inline]
 fn account_entry(
     ctx: &ScanContext,
