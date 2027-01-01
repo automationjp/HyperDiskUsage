@@ -5,6 +5,10 @@ use super::{MftReader, VolumeSource};
 pub(super) struct ReadWindow {
     start: u64,
     bytes: Vec<u8>,
+    // Logical byte offset and index of the most recent sequential extent.
+    // The run list can grow during bootstrap but never reorders its prefix.
+    run_start: u64,
+    run_index: usize,
     pub(super) limit: usize,
 }
 
@@ -13,6 +17,8 @@ impl Default for ReadWindow {
         Self {
             start: 0,
             bytes: Vec::new(),
+            run_start: 0,
+            run_index: 0,
             limit: 1024 * 1024,
         }
     }
@@ -30,11 +36,13 @@ impl ReadWindow {
 }
 
 impl<S: VolumeSource> MftReader<S> {
-    pub(super) fn raw_record(&mut self, number: u64, prefetch: bool) -> Option<Vec<u8>> {
+    /// Always overwrite an entire record before the caller sees success.
+    /// A failed read can leave a mixture of bytes from different records.
+    pub(super) fn raw_record(&mut self, number: u64, prefetch: bool, buf: &mut [u8]) -> Option<()> {
         let size = self.geometry.record_size as usize;
         let mut logical = number.checked_mul(size as u64)?;
         let cluster = self.geometry.cluster_size() as u64;
-        let mut buf = vec![0; size];
+        debug_assert_eq!(buf.len(), size);
         let mut filled = 0;
         while filled < size {
             if let Some(at) = logical.checked_sub(self.window.start) {
@@ -47,26 +55,14 @@ impl<S: VolumeSource> MftReader<S> {
                     continue;
                 }
             }
-            let mut run_start = 0u64;
-            let mut mapped = None;
-            for run in &self.runs {
-                let length = run.length.checked_mul(cluster)?;
-                let end = run_start.checked_add(length)?;
-                if logical < end {
-                    let within = logical.checked_sub(run_start)?;
-                    let physical = run.lcn?.checked_mul(cluster)?.checked_add(within)?;
-                    mapped = Some((physical, end - logical));
-                    break;
-                }
-                run_start = end;
-            }
-            let (physical, remaining) = mapped?;
+            let (physical, remaining) = self.locate_extent(logical, cluster, prefetch)?;
             let take = (size - filled).min(usize::try_from(remaining).unwrap_or(usize::MAX));
             // Random extension misses bypass the sequential window. The range
             // is capped at this physical extent, even when a record straddles it.
             if prefetch && self.window.limit > 0 {
                 let length = remaining.min(self.window.limit as u64) as usize;
-                self.window.clear();
+                // A successful read overwrites the entire slice. Retain
+                // initialized bytes so a full refill needs no zeroing.
                 self.window.bytes.resize(length, 0);
                 if self.source.read_at(physical, &mut self.window.bytes) {
                     self.window.start = logical;
@@ -85,6 +81,31 @@ impl<S: VolumeSource> MftReader<S> {
             logical = logical.checked_add(take as u64)?;
             filled += take;
         }
-        Some(buf)
+        Some(())
+    }
+
+    fn locate_extent(&mut self, logical: u64, cluster: u64, prefetch: bool) -> Option<(u64, u64)> {
+        // Resume a forward scan at its last extent. Backward lookups
+        // start at zero, and extension reads never move this cursor.
+        let (first, mut run_start) = if self.runs.len() > 1 && logical >= self.window.run_start {
+            (self.window.run_index, self.window.run_start)
+        } else {
+            (0, 0)
+        };
+        for (index, run) in self.runs.iter().enumerate().skip(first) {
+            let length = run.length.checked_mul(cluster)?;
+            let end = run_start.checked_add(length)?;
+            if logical < end {
+                let within = logical.checked_sub(run_start)?;
+                let physical = run.lcn?.checked_mul(cluster)?.checked_add(within)?;
+                if prefetch && self.runs.len() > 1 {
+                    self.window.run_start = run_start;
+                    self.window.run_index = index;
+                }
+                return Some((physical, end - logical));
+            }
+            run_start = end;
+        }
+        None
     }
 }

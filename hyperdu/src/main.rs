@@ -1156,13 +1156,7 @@ fn main() -> Result<()> {
             let auto_cjson = args.verbose.then(|| PathBuf::from("class-report.json"));
             let auto_ccsv = args.verbose.then(|| PathBuf::from("class-report.csv"));
             if let Some(p) = args.class_report.as_ref().or(auto_cjson.as_ref()) {
-                let mut file = File::create(p)?;
-                let json = serde_json::to_string_pretty(&serde_json::json!({
-                    "by_category": class_stats.by_category,
-                    "by_extension": class_stats.by_extension,
-                    "top_consumers": class_stats.top_consumers.iter().rev().take(200).map(|(sz, v)| serde_json::json!({"size": sz, "paths": v})).collect::<Vec<_>>()
-                }))?;
-                file.write_all(json.as_bytes())?;
+                hyperdu_core::report::save_classification_json(p, &class_stats)?;
                 outln!("wrote class-report: {}", p.display());
             }
             if let Some(p) = args.class_report_csv.as_ref().or(auto_ccsv.as_ref()) {
@@ -1283,12 +1277,22 @@ fn main() -> Result<()> {
         let mut scanned_files = 0u64;
         for root in &roots {
             let t0 = std::time::Instant::now();
-            match hyperdu_core::scan_directory(root, &opt) {
-                Ok(map) => {
-                    // A nested operand can itself be hidden by the first operand's depth.
-                    // Progress still counts every file from its unfiltered root entry.
-                    let root_files = map.get(root).map_or(0, |s| s.files);
-                    let entries = compat_rows(map.into_iter(), &roots, max_depth);
+            let scan = if max_depth == Some(0) && roots.len() == 1 {
+                hyperdu_core::scan_directory_total(root, &opt).map(|total| {
+                    let files = total.map_or(0, |s| s.files);
+                    let rows = total.into_iter().map(|stat| (root.clone(), stat));
+                    (files, compat_rows(rows, &roots, max_depth))
+                })
+            } else {
+                hyperdu_core::scan_directory(root, &opt).map(|map| {
+                    // Nested operands can be hidden by the first operand's depth.
+                    // Progress still counts every file from the unfiltered root.
+                    let files = map.get(root).map_or(0, |s| s.files);
+                    (files, compat_rows(map.into_iter(), &roots, max_depth))
+                })
+            };
+            match scan {
+                Ok((root_files, entries)) => {
                     let print = || {
                         for (p, s) in entries {
                             print_row(&p, &s);
@@ -1365,8 +1369,48 @@ fn compat_rows<P: AsRef<Path>, S>(
         let path = p.as_ref();
         !path.as_os_str().is_empty() && within_display_depth(path, roots, max_depth)
     }));
+    #[cfg(unix)]
+    {
+        let offset = shared_separator(visible.iter().map(|(p, _)| p.as_ref()));
+        if offset != 0 {
+            visible.sort_unstable_by(|a, b| {
+                post_order_cmp(
+                    sort_suffix(a.0.as_ref(), offset),
+                    sort_suffix(b.0.as_ref(), offset),
+                )
+            });
+            return visible;
+        }
+    }
     visible.sort_unstable_by(|a, b| post_order_cmp(a.0.as_ref(), b.0.as_ref()));
     visible
+}
+
+/// Skip the shared part of a Unix path once per listing instead of
+/// decoding the same components on every comparison. Keep the last
+/// common slash so `.` inside the path never becomes a leading `.`.
+#[cfg(unix)]
+fn shared_separator<'a>(mut paths: impl Iterator<Item = &'a Path>) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut prefix = paths.next().map_or(&[][..], |p| p.as_os_str().as_bytes());
+    for path in paths {
+        let bytes = path.as_os_str().as_bytes();
+        if !bytes.starts_with(prefix) {
+            let len = bytes.iter().zip(prefix).take_while(|(a, b)| a == b).count();
+            prefix = &prefix[..len];
+            if prefix.len() < 2 {
+                return 0;
+            }
+        }
+    }
+    prefix.iter().rposition(|&b| b == b'/').unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn sort_suffix(path: &Path, offset: usize) -> &Path {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    Path::new(OsStr::from_bytes(&path.as_os_str().as_bytes()[offset..]))
 }
 
 /// Whether `--max-depth` lets this row be printed.
@@ -1385,6 +1429,11 @@ fn within_display_depth(path: &Path, roots: &[PathBuf], max_depth: Option<u64>) 
     let Some(limit) = max_depth else {
         return true;
     };
+    // Even a one-byte component needs a byte of the path. This also
+    // covers limits too wide for usize on 32-bit targets.
+    if limit >= path.as_os_str().len() as u64 {
+        return true;
+    }
     roots
         .iter()
         // First operand in command-line order, not the closest one. du walks
@@ -1394,9 +1443,9 @@ fn within_display_depth(path: &Path, roots: &[PathBuf], max_depth: Option<u64>) 
         // `--max-depth 1 root root/a` print `root/a/a1`, which is two levels
         // below the operand that owns it.
         .find_map(|root| path.strip_prefix(root).ok())
-        .map(|rel| rel.components().count() as u64)
-        // Not under any operand: not ours to hide.
-        .is_none_or(|depth| depth <= limit)
+        // A component at index `limit` already puts this path too deep.
+        // Stop there, even if a scan reached many more levels.
+        .is_none_or(|rel| rel.components().nth(limit as usize).is_none())
 }
 
 /// Orders rows the way du lays a tree out: every child before its parent, so
@@ -1669,6 +1718,33 @@ mod display_depth_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shared_prefix_preserves_component_order_and_non_utf8_paths() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let mut paths = vec![
+            Path::new("/work/tree/a.txt"),
+            Path::new("/work/tree/a/b"),
+            Path::new("/work/tree/a!"),
+            Path::new("/work/tree/a"),
+            Path::new("/work/tree"),
+            Path::new("/work/./tree/z/../leaf"),
+            Path::new(OsStr::from_bytes(b"/work/tree/\xff")),
+        ];
+        assert_eq!(shared_separator(paths.iter().copied()), "/work".len());
+        for extra in ["/work/tree//x", "/elsewhere", "relative"] {
+            paths.push(Path::new(extra));
+            let mut expected = paths.clone();
+            expected.sort_unstable_by(|a, b| post_order_cmp(a, b));
+            let rows = compat_rows(paths.iter().map(|&p| (p, ())), &[], None);
+            assert_eq!(
+                rows.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
     /// Absence of the flag, not a value, is how du spells unlimited.
     #[test]
     fn none_prints_everything() {
@@ -1711,6 +1787,20 @@ mod display_depth_tests {
     fn naming_the_inner_operand_first_measures_from_it() {
         let roots = vec![PathBuf::from("/r/a"), PathBuf::from("/r")];
         assert!(within_display_depth(Path::new("/r/a/b"), &roots, Some(1)));
+    }
+
+    #[test]
+    fn deep_paths_obey_component_boundaries_and_large_limits() {
+        let mut path = PathBuf::from("/r");
+        for _ in 0..256 {
+            path.push("child");
+        }
+        for limit in [0, 1, 255, 256, 257, 1 << 32, u64::MAX] {
+            assert_eq!(
+                within_display_depth(&path, &roots(), Some(limit)),
+                limit >= 256
+            );
+        }
     }
 
     #[test]

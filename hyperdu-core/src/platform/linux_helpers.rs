@@ -1,6 +1,42 @@
-use std::{ffi::CString, mem::MaybeUninit};
+use std::{
+    ffi::{CString, OsStr},
+    mem::MaybeUninit,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+};
 
 use crate::Options;
+
+/// Per-directory workspace for filters that see a full path. Keep the original
+/// separator spelling and arbitrary Unix bytes, exactly as Path::join would.
+/// Only the synchronous match borrows this buffer; jobs own their paths.
+pub(super) struct FilterPath {
+    bytes: Vec<u8>,
+    prefix_len: usize,
+}
+
+impl FilterPath {
+    pub(super) fn new(dir: &Path) -> Self {
+        let prefix = dir.as_os_str().as_bytes();
+        let mut bytes = Vec::with_capacity(prefix.len() + 1 + 64);
+        bytes.extend_from_slice(prefix);
+        if !prefix.is_empty() && !prefix.ends_with(b"/") {
+            bytes.push(b'/');
+        }
+        Self {
+            prefix_len: bytes.len(),
+            bytes,
+        }
+    }
+
+    #[inline]
+    pub(super) fn child(&mut self, name: &[u8]) -> &Path {
+        // getdents64 returns a single component, never an absolute path.
+        self.bytes.truncate(self.prefix_len);
+        self.bytes.extend_from_slice(name);
+        Path::new(OsStr::from_bytes(&self.bytes))
+    }
+}
 
 // On glibc targets we prefer statx to minimize syscalls and fetch fields efficiently.
 // musl targets lack some statx definitions in libc; provide a metadata/fstatat fallback.
@@ -48,43 +84,11 @@ pub unsafe fn dirent_d_off(ptr: *const u8) -> u64 {
     *(ptr.add(8) as *const i64) as u64
 }
 
-#[inline(always)]
-pub unsafe fn dirent_name_len(ptr: *const u8, reclen: isize) -> usize {
-    let mut name_len = 0usize;
-    while (19 + name_len as isize) < reclen {
-        let c = *ptr.add((19 + name_len as isize) as usize);
-        if c == 0 {
-            break;
-        }
-        name_len += 1;
-    }
-    name_len
-}
-
-/// Safe slice view over a dirent's name given base pointer and reclen
-#[inline(always)]
-pub unsafe fn dirent_name_slice<'a>(ptr: *const u8, reclen: isize) -> &'a [u8] {
-    let name_len = dirent_name_len(ptr, reclen);
-    let name_ptr = ptr.add(19);
-    std::slice::from_raw_parts(name_ptr, name_len)
-}
-
-/// The dirent's name as a NUL-terminated C string, borrowed from the getdents64
-/// buffer itself.
-///
-/// `d_name` is already NUL-terminated (the kernel pads the record out to
-/// `d_reclen`), so a syscall that wants a `*const c_char` can use this pointer
-/// directly. Copying the name into a `CString` first cost one malloc and one
-/// free per file, and the allocator is the second-largest item in a warm scan
-/// profile after `statx` itself.
-///
-/// # Safety
-/// The pointer is only valid until the next `getdents64` overwrites the buffer,
-/// so it must be consumed within the same iteration. Anything that outlives the
-/// iteration has to copy the bytes.
-#[inline(always)]
-pub unsafe fn dirent_name_ptr(ptr: *const u8) -> *const libc::c_char {
-    ptr.add(19) as *const libc::c_char
+/// Check the name terminator within this record, ignoring alignment padding.
+/// The same borrow supplies both the byte filters and the metadata syscall.
+#[inline]
+pub fn dirent_name(record: &[u8]) -> Option<&std::ffi::CStr> {
+    std::ffi::CStr::from_bytes_until_nul(record.get(19..)?).ok()
 }
 
 /// Perform statx syscall with proper error handling (glibc)
@@ -383,14 +387,11 @@ impl FileCounter {
         let files = std::mem::take(&mut self.files);
         let bytes = std::mem::take(&mut self.bytes);
         ctx.report_progress_batch(opt, files, bytes, || match self.sample.as_ref() {
-            Some(slot) if !slot.name.is_empty() => {
-                use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-                (
-                    dir.join(OsStr::from_bytes(&slot.name)),
-                    slot.logical,
-                    slot.physical,
-                )
-            }
+            Some(slot) if !slot.name.is_empty() => (
+                dir.join(OsStr::from_bytes(&slot.name)),
+                slot.logical,
+                slot.physical,
+            ),
             _ => (dir.to_path_buf(), 0, 0),
         });
     }
@@ -411,6 +412,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filter_paths_preserve_join_bytes_and_reuse_capacity() {
+        for dir in ["", ".", "/", "relative/", "/var/資料//", "./a/../b"] {
+            let dir = Path::new(dir);
+            let mut scratch = FilterPath::new(dir);
+            let longest = [b'X'; 255];
+            scratch.child(&longest);
+            let allocation = scratch.bytes.as_ptr();
+            for name in [
+                b"x".as_slice(),
+                b"not-utf8-\xff",
+                "資料".as_bytes(),
+                &longest,
+            ] {
+                let expected = dir.join(OsStr::from_bytes(name));
+                let actual = scratch.child(name);
+                assert_eq!(
+                    actual.as_os_str().as_bytes(),
+                    expected.as_os_str().as_bytes()
+                );
+                assert_eq!(scratch.bytes.as_ptr(), allocation);
+            }
+        }
+    }
+
+    #[test]
     fn packed_dev_matches_the_statx_encoding() {
         assert_eq!(packed_dev(libc::makedev(8, 17)), (8u64 << 32) | 17);
     }
@@ -421,5 +447,15 @@ mod tests {
             packed_dev(libc::makedev(8, 1)),
             packed_dev(libc::makedev(9, 1))
         );
+    }
+    #[test]
+    fn dirent_name_is_borrowed_and_bounded_by_this_record() {
+        let mut record = vec![0u8; 19];
+        record.extend_from_slice(b"a\xff\0padding");
+        let name = dirent_name(&record).unwrap();
+        assert_eq!(name.to_bytes(), b"a\xff");
+        assert_eq!(name.to_bytes().as_ptr(), record[19..].as_ptr());
+        assert!(dirent_name(&record[..21]).is_none());
+        assert!(dirent_name(&record[..18]).is_none());
     }
 }

@@ -15,7 +15,10 @@ type Orders = [Arc<[u32]>; 4];
 type Node = (u32, PathBuf, Stat, bool);
 pub enum Update {
     Nodes(Vec<Node>),
-    Parent(PathBuf, Orders),
+    Indexed {
+        nodes: Vec<Node>,
+        parents: Vec<(PathBuf, Orders)>,
+    },
     Direct(Stat),
     Resolved(PathBuf),
     Reset,
@@ -24,6 +27,7 @@ impl Update {
     pub fn work(&self) -> usize {
         match self {
             Self::Nodes(nodes) => nodes.len(),
+            Self::Indexed { nodes, parents } => nodes.len() + parents.len(),
             _ => 1,
         }
     }
@@ -220,57 +224,7 @@ pub fn start(
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 core::scan_directory_mode(&root, &opt, params.mode, |event| {
-                    let (prepared, resolved) = match event {
-                        ScanEvent::RootListed {
-                            directories,
-                            direct_files,
-                            ..
-                        } => {
-                            model.direct_files = direct_files;
-                            (model.expect(directories), None)
-                        }
-                        ScanEvent::ChildCompleted { root, map } => {
-                            (model.absorb(&root, map), Some(root))
-                        }
-                        ScanEvent::BatchCompleted { map } => {
-                            let prepared = model.replace_batch(map);
-                            if !send(Msg::Update(Update::Reset)) {
-                                return;
-                            }
-                            (prepared, None)
-                        }
-                        event => {
-                            send(Msg::Core(event));
-                            return;
-                        }
-                    };
-                    if !send(Msg::Update(Update::Direct(model.direct_files))) {
-                        return;
-                    }
-                    let mut nodes = prepared.nodes.into_iter();
-                    loop {
-                        if worker_cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let chunk: Vec<_> = nodes.by_ref().take(CHUNK_NODES).collect();
-                        if chunk.is_empty() {
-                            break;
-                        }
-                        if !send(Msg::Update(Update::Nodes(chunk))) {
-                            return;
-                        }
-                    }
-                    // FIFO guarantees all referenced IDs exist before publication.
-                    for (parent, orders) in prepared.parents {
-                        if worker_cancel.load(Ordering::Relaxed)
-                            || !send(Msg::Update(Update::Parent(parent, orders)))
-                        {
-                            return;
-                        }
-                    }
-                    if let Some(root) = resolved {
-                        send(Msg::Update(Update::Resolved(root)));
-                    }
+                    model.publish(event, send);
                 })
             }));
             match result {
@@ -304,6 +258,14 @@ pub struct Model {
     pub direct_files: Stat,
 }
 
+fn metric(sort: usize, stat: &Stat) -> u64 {
+    match sort {
+        1 => stat.logical,
+        2 => stat.files,
+        _ => stat.physical,
+    }
+}
+
 fn sibling_order(
     sort: usize,
     (pa, sa): (&Path, &Stat),
@@ -323,6 +285,79 @@ impl Model {
         Self {
             root,
             ..Self::default()
+        }
+    }
+    fn publish(&mut self, event: ScanEvent, mut send: impl FnMut(Msg) -> bool) {
+        let (prepared, resolved) = match event {
+            ScanEvent::RootListed {
+                directories,
+                direct_files,
+                ..
+            } => {
+                self.direct_files = direct_files;
+                if !send(Msg::Update(Update::Direct(direct_files))) {
+                    return;
+                }
+                (self.expect(directories), None)
+            }
+            ScanEvent::ChildCompleted { root, map } => {
+                // A normal child row clears its own pending marker. A skipped
+                // or unreadable child may have no row, so resolve it explicitly.
+                let missing = !map.contains_key(&root);
+                (self.absorb(&root, map), missing.then_some(root))
+            }
+            ScanEvent::BatchCompleted { map } => {
+                let prepared = self.replace_batch(map);
+                if !send(Msg::Update(Update::Reset))
+                    || !send(Msg::Update(Update::Direct(self.direct_files)))
+                {
+                    return;
+                }
+                (prepared, None)
+            }
+            other => {
+                send(Msg::Core(other));
+                return;
+            }
+        };
+        // The common case is a small child. Move its two buffers directly
+        // into one message without a second allocation or repaint.
+        let Prepared { nodes, parents } = prepared;
+        let work = nodes.len() + parents.len();
+        if work <= CHUNK_NODES {
+            if work > 0
+                && (self.cancelled() || !send(Msg::Update(Update::Indexed { nodes, parents })))
+            {
+                return;
+            }
+        } else {
+            let mut nodes = nodes.into_iter();
+            let mut parents = parents.into_iter();
+            while nodes.len() != 0 || parents.len() != 0 {
+                if self.cancelled() {
+                    return;
+                }
+                let chunk: Vec<_> = nodes.by_ref().take(CHUNK_NODES).collect();
+                let room = CHUNK_NODES - chunk.len();
+                // Only the final node chunk may share space with parent
+                // orders. Every referenced ID must exist before publication.
+                let update = if room == 0 || parents.len() == 0 {
+                    Update::Nodes(chunk)
+                } else {
+                    Update::Indexed {
+                        nodes: chunk,
+                        parents: parents.by_ref().take(room).collect(),
+                    }
+                };
+                if !send(Msg::Update(update)) {
+                    return;
+                }
+            }
+        }
+        if let Some(root) = resolved {
+            if !self.cancelled() {
+                send(Msg::Update(Update::Resolved(root)));
+            }
         }
     }
     fn expect(&mut self, dirs: Vec<PathBuf>) -> Prepared {
@@ -393,7 +428,7 @@ impl Model {
         if self.cancelled() {
             return Prepared::default();
         }
-        self.set_node(id, path.clone(), stat, false);
+        self.store_node(id, path.as_path(), stat, false);
         prepared.nodes.push((id, path, stat, false));
         self.children.insert(self.root.clone(), orders.clone());
         prepared.parents.push((self.root.clone(), orders));
@@ -429,16 +464,22 @@ impl Model {
             if nodes.len() % CHUNK_NODES == 0 && self.cancelled() {
                 break;
             }
-            let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            let Some(parent) = path.parent() else {
                 continue;
             };
-            let indices = touched
-                .entry(parent)
-                .or_insert_with(|| self.children_of(path.parent().unwrap()).to_vec());
+            // Most siblings share a parent. Only allocate its key when
+            // opening the group, not for each lookup in the same group.
+            let indices = if let Some(ids) = touched.get_mut(parent) {
+                ids
+            } else {
+                touched
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| self.children_of(parent).to_vec())
+            };
             let existing = self.paths.get(&path).copied();
             let index = existing.unwrap_or(self.entries.len() as u32);
             let pending = self.pending.contains(&path);
-            self.set_node(index, path.clone(), stat, pending);
+            self.store_node(index, path.as_path(), stat, pending);
             if existing.is_none() {
                 indices.push(index);
             }
@@ -446,17 +487,9 @@ impl Model {
         }
         let mut parents = Vec::with_capacity(touched.len());
         for (parent, indices) in touched {
-            if self.cancelled() {
+            let Some(orders) = self.sibling_orders(indices) else {
                 break;
-            }
-            let orders: Orders = std::array::from_fn(|sort| {
-                if self.cancelled() {
-                    return Arc::from([]);
-                }
-                let mut sorted = indices.clone();
-                sorted.sort_unstable_by(|&a, &b| sibling_order(sort, self.entry(a), self.entry(b)));
-                Arc::from(sorted)
-            });
+            };
             if self.cancelled() {
                 break;
             }
@@ -465,7 +498,67 @@ impl Model {
         }
         Prepared { nodes, parents }
     }
+    // Sort names once. For placeholders, single children and many small
+    // directories this already satisfies every sort option. Keep sharing
+    // until a completed child actually moves and Arc::make_mut splits it.
+    fn sibling_orders(&self, mut indices: Vec<u32>) -> Option<Orders> {
+        if self.cancelled() {
+            return None;
+        }
+        indices.sort_unstable_by(|&a, &b| self.entry(a).0.cmp(self.entry(b).0));
+        let names: Arc<[u32]> = indices.into();
+        let mut orders: Orders = std::array::from_fn(|_| names.clone());
+        for sort in 0..3 {
+            if self.cancelled() {
+                return None;
+            }
+            // Ties are already in path order, so this check needs no path
+            // comparisons even for thousands of zero-sized placeholders.
+            if names.is_sorted_by(|&a, &b| {
+                metric(sort, self.entry(a).1) >= metric(sort, self.entry(b).1)
+            }) {
+                continue;
+            }
+            let compare = |&a: &u32, &b: &u32| sibling_order(sort, self.entry(a), self.entry(b));
+            // Physical and logical size can yield identical rankings. Check
+            // the full tie break before sharing a non-alphabetical order.
+            if let Some(previous) = orders[..sort].iter().find(|order| {
+                !Arc::ptr_eq(order, &names) && order.is_sorted_by(|a, b| !compare(a, b).is_gt())
+            }) {
+                orders[sort] = previous.clone();
+            } else {
+                // Numeric sorts need only an integer tie break: the position
+                // in the name order is exactly the original path comparison.
+                // Build keys for one metric at a time and retain only the
+                // final display IDs once the sort is complete.
+                let mut keys: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, &id)| {
+                        (
+                            std::cmp::Reverse(metric(sort, self.entry(id).1)),
+                            rank as u32,
+                            id,
+                        )
+                    })
+                    .collect();
+                keys.sort_unstable();
+                orders[sort] = keys
+                    .into_iter()
+                    .map(|(_, _, id)| id)
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+        }
+        Some(orders)
+    }
     fn set_node(&mut self, index: u32, path: PathBuf, stat: Stat, pending: bool) {
+        // The UI owns the queued path and can transfer it into the new entry.
+        self.store_node(index, path, stat, pending);
+    }
+    // Workers borrow the path they still need to send. Updating a known row
+    // by ID does not materialize another owned path on either side.
+    fn store_node(&mut self, index: u32, path: impl Into<PathBuf>, stat: Stat, pending: bool) {
         let old = if (index as usize) < self.entries.len() {
             std::mem::replace(
                 &mut Arc::make_mut(&mut self.entries)[index as usize].1,
@@ -477,20 +570,26 @@ impl Model {
                 self.entries.len(),
                 "ordered display node IDs"
             );
+            let path = path.into();
             self.paths.insert(path.clone(), index);
-            Arc::make_mut(&mut self.entries).push((path.clone(), stat));
+            Arc::make_mut(&mut self.entries).push((path, stat));
             Stat::default()
         };
+        let path = &self.entries[index as usize].0;
         if let Some(parent) = path.parent() {
-            let sum = self.child_sums.entry(parent.to_path_buf()).or_default();
+            let sum = if let Some(sum) = self.child_sums.get_mut(parent) {
+                sum
+            } else {
+                self.child_sums.entry(parent.to_path_buf()).or_default()
+            };
             sum.files = sum.files.saturating_sub(old.files) + stat.files;
             sum.logical = sum.logical.saturating_sub(old.logical) + stat.logical;
             sum.physical = sum.physical.saturating_sub(old.physical) + stat.physical;
         }
-        if pending {
-            self.pending.insert(path);
-        } else {
-            self.pending.remove(&path);
+        if !pending {
+            self.pending.remove(path);
+        } else if !self.pending.contains(path) {
+            self.pending.insert(path.clone());
         }
     }
     pub fn apply(&mut self, update: Update) {
@@ -500,8 +599,11 @@ impl Model {
                     self.set_node(index, path, stat, pending);
                 }
             }
-            Update::Parent(parent, orders) => {
-                self.children.insert(parent, orders);
+            Update::Indexed { nodes, parents } => {
+                for (index, path, stat, pending) in nodes {
+                    self.set_node(index, path, stat, pending);
+                }
+                self.children.extend(parents);
             }
             Update::Direct(stat) => self.direct_files = stat,
             Update::Resolved(path) => {
@@ -659,6 +761,74 @@ mod tests {
         assert_eq!(o.prefetch, Some(false));
     }
     #[test]
+    fn received_paths_move_into_rows_and_replacements_keep_their_identity() {
+        let root = PathBuf::from("root");
+        let path = root.join("資料");
+        let pointer = path.as_os_str().as_encoded_bytes().as_ptr();
+        let mut model = Model::new(root.clone());
+        model.apply(Update::Nodes(vec![(0, path, Stat::default(), true)]));
+        let child = root.join("資料");
+        assert!(model.is_pending(&child));
+        assert_eq!(
+            model.entry(0).0.as_os_str().as_encoded_bytes().as_ptr(),
+            pointer
+        );
+
+        // Existing rows already have both a display path and a lookup key.
+        // Replacing a stat should not materialize another owned path.
+        struct UnusedPath;
+        impl From<UnusedPath> for PathBuf {
+            fn from(_: UnusedPath) -> Self {
+                panic!("allocated a replacement path");
+            }
+        }
+        model.store_node(
+            0,
+            UnusedPath,
+            Stat {
+                logical: 7,
+                physical: 11,
+                files: 3,
+            },
+            false,
+        );
+        assert_eq!(
+            model.entry(0).0.as_os_str().as_encoded_bytes().as_ptr(),
+            pointer
+        );
+        assert!(!model.is_pending(&child));
+        assert_eq!(model.paths[&child], 0);
+        assert_eq!(model.total_of(&root).files, 3);
+
+        let snapshot = model.export_snapshot();
+        let sibling = root.join("sibling");
+        model.store_node(
+            1,
+            sibling.as_path(),
+            Stat {
+                files: 4,
+                ..Stat::default()
+            },
+            false,
+        );
+        model.store_node(
+            0,
+            child.as_path(),
+            Stat {
+                files: 2,
+                ..Stat::default()
+            },
+            false,
+        );
+        assert_eq!(model.paths[&sibling], 1);
+        assert_eq!(model.total_of(&root).files, 6);
+        assert_eq!(model.total_of(&root).physical, 0);
+        assert_eq!(model.child_sums.len(), 1);
+        assert_eq!(snapshot.rows().len(), 2);
+        assert_eq!(snapshot.entries[0].1.files, 3);
+    }
+
+    #[test]
     fn placeholders_are_replaced_and_direct_files_have_no_fake_path() {
         let root = PathBuf::from("root");
         let child = root.join("a");
@@ -689,10 +859,10 @@ mod tests {
     #[test]
     fn completed_children_match_full_sort_and_share_unchanged_orders() {
         fn publish(ui: &mut Model, prepared: Prepared) {
-            ui.apply(Update::Nodes(prepared.nodes));
-            for (parent, orders) in prepared.parents {
-                ui.apply(Update::Parent(parent, orders));
-            }
+            ui.apply(Update::Indexed {
+                nodes: prepared.nodes,
+                parents: prepared.parents,
+            });
         }
         let root = PathBuf::from("root");
         let mut worker = Model::new(root.clone());
@@ -753,6 +923,120 @@ mod tests {
         assert_eq!(ui.pending_count(), 0);
         assert_eq!(ui.entry_count(), 5);
         assert_eq!(ui.direct_files_of(&root.join("c")).physical, 5);
+    }
+
+    #[test]
+    fn bounded_messages_publish_all_node_ids_before_their_parent_orders() {
+        let root = PathBuf::from("root");
+        let mut worker = Model::new(root.clone());
+        let mut ui = Model::new(root.clone());
+        let mut map = StatMap::default();
+        // Exceed both one node chunk and one parent chunk.
+        let n = 2 * CHUNK_NODES + 7;
+        for i in 0..n {
+            let path = root.join(format!("dir{i}"));
+            map.insert(path.join("leaf"), Stat::default());
+            map.insert(path, Stat::default());
+        }
+        let mut costs = Vec::new();
+        worker.publish(ScanEvent::BatchCompleted { map }, |message| {
+            let Msg::Update(update) = message else {
+                panic!("expected a display update")
+            };
+            costs.push(update.work());
+            ui.apply(update);
+            assert!(ui
+                .children
+                .values()
+                .flatten()
+                .all(|order| { order.iter().all(|&id| (id as usize) < ui.entry_count()) }));
+            true
+        });
+        let rows = 2 * n + n + 1; // nodes, nested parent orders and the root order
+        assert_eq!(costs.len(), 2 + rows.div_ceil(CHUNK_NODES)); // reset and direct files
+        assert_eq!(costs.iter().sum::<usize>(), 2 + rows);
+        assert!(costs.iter().all(|&n| (1..=CHUNK_NODES).contains(&n)));
+        assert_eq!(ui.children, worker.children);
+        assert_eq!(ui.entry_count(), 2 * n);
+    }
+
+    #[test]
+    fn one_message_resolves_a_small_child_or_an_unreadable_placeholder() {
+        let root = PathBuf::from("root");
+        let mut worker = Model::new(root.clone());
+        let mut ui = Model::new(root.clone());
+        let direct = Stat {
+            files: 3,
+            ..Stat::default()
+        };
+        let child = root.join("child");
+        let skipped = root.join("skipped");
+        let mut publish = |worker: &mut Model, event| {
+            let mut costs = Vec::new();
+            worker.publish(event, |message| {
+                let Msg::Update(update) = message else {
+                    panic!("expected a display update")
+                };
+                costs.push(update.work());
+                ui.apply(update);
+                true
+            });
+            costs
+        };
+        let listed = ScanEvent::RootListed {
+            root: root.clone(),
+            directories: vec![child.clone(), skipped.clone()],
+            direct_files: direct,
+        };
+        assert_eq!(publish(&mut worker, listed), [1, 3]);
+        let mut map = StatMap::default();
+        map.insert(
+            child.clone(),
+            Stat {
+                files: 5,
+                ..Stat::default()
+            },
+        );
+        assert_eq!(
+            publish(&mut worker, ScanEvent::ChildCompleted { root: child, map }),
+            [2]
+        );
+        let missed = ScanEvent::ChildCompleted {
+            root: skipped,
+            map: StatMap::default(),
+        };
+        assert_eq!(publish(&mut worker, missed), [1]);
+        assert_eq!(ui.pending_count(), 0);
+        assert_eq!(ui.total_of(&root).files, 8);
+        assert_eq!(ui.children, worker.children);
+    }
+
+    #[test]
+    fn cancellation_or_disconnect_stops_publication_between_chunks() {
+        for disconnect in [false, true] {
+            let root = PathBuf::from("root");
+            let mut worker = Model::new(root.clone());
+            let cancel = Arc::new(AtomicBool::new(false));
+            worker.cancel = Some(cancel.clone());
+            let dirs = (0..(CHUNK_NODES + 2))
+                .map(|i| root.join(i.to_string()))
+                .collect();
+            let listed = ScanEvent::RootListed {
+                root,
+                directories: dirs,
+                direct_files: Stat::default(),
+            };
+            let mut sends = 0;
+            worker.publish(listed, |message| {
+                sends += 1;
+                if matches!(message, Msg::Update(Update::Nodes(_))) {
+                    cancel.store(!disconnect, Ordering::Relaxed);
+                    return !disconnect;
+                }
+                true
+            });
+            assert_eq!(sends, 2, "direct and the first node chunk");
+        }
     }
 
     #[test]
@@ -842,6 +1126,86 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_share_one_order_until_a_metric_moves() {
+        let root = PathBuf::from("root");
+        let mut model = Model::new(root.clone());
+        let paths: Vec<_> = (0..1024)
+            .rev()
+            .map(|i| root.join(format!("d{i:04}")))
+            .collect();
+        model.expect(paths);
+        let shared = model.children[&root][3].clone();
+        assert!(model.children[&root]
+            .iter()
+            .all(|order| Arc::ptr_eq(order, &shared)));
+        assert_eq!(model.entry(shared[0]).0, root.join("d0000"));
+
+        let child = root.join("d1023");
+        let mut map = StatMap::default();
+        map.insert(
+            child.clone(),
+            Stat {
+                logical: 10,
+                ..Stat::default()
+            },
+        );
+        model.absorb(&child, map);
+        let updated = &model.children[&root];
+        assert_eq!(model.entry(updated[1][0]).0, child);
+        assert!(!Arc::ptr_eq(&updated[1], &shared));
+        for sort in [0, 2, 3] {
+            assert!(Arc::ptr_eq(&updated[sort], &shared));
+        }
+        assert_eq!(model.entry(shared[0]).0, root.join("d0000"));
+    }
+
+    #[test]
+    fn equal_rankings_share_but_new_ties_still_use_name_order() {
+        let root = PathBuf::from("root");
+        let mut model = Model::new(root.clone());
+        model.insert_all(
+            [("c", 3, 5, 9), ("b", 2, 3, 9), ("a", 1, 1, 1)]
+                .into_iter()
+                .map(|(name, physical, logical, files)| {
+                    (
+                        root.join(name),
+                        Stat {
+                            physical,
+                            logical,
+                            files,
+                        },
+                    )
+                }),
+        );
+        let orders = &model.children[&root];
+        assert!(Arc::ptr_eq(&orders[0], &orders[1]));
+        // The file-count tie between b and c must be ordered by path.
+        assert_eq!(&*orders[0], &[0, 1, 2]);
+        assert_eq!(&*orders[2], &[1, 0, 2]);
+        assert_eq!(&*orders[3], &[2, 1, 0]);
+    }
+
+    #[test]
+    fn mixed_numeric_keys_match_the_original_path_comparator() {
+        let root = PathBuf::from("root");
+        let mut model = Model::new(root.clone());
+        model.insert_all((0..1024u64).map(|i| {
+            let path = root.join(format!("資料{:04}", (i * 313) % 1024));
+            let stat = Stat {
+                logical: (i * 7) % 61,
+                physical: (i * 23) % 19,
+                files: i % 3,
+            };
+            (path, stat)
+        }));
+        for (sort, ids) in model.children[&root].iter().enumerate() {
+            let mut expected: Vec<_> = (0..1024).collect();
+            expected.sort_unstable_by(|&a, &b| sibling_order(sort, model.entry(a), model.entry(b)));
+            assert_eq!(ids.as_ref(), expected);
+        }
+    }
+
+    #[test]
     fn worker_orders_and_cached_totals_match_after_bounded_updates() {
         let root = PathBuf::from("root");
         let mut worker = Model::new(root.clone());
@@ -863,9 +1227,10 @@ mod tests {
         for node in prepared.nodes {
             ui.apply(Update::Nodes(vec![node]));
         }
-        for (parent, orders) in prepared.parents {
-            ui.apply(Update::Parent(parent, orders));
-        }
+        ui.apply(Update::Indexed {
+            nodes: vec![],
+            parents: prepared.parents,
+        });
         for (sort, names) in ["bca", "acb", "acb", "abc"].into_iter().enumerate() {
             let actual: String = ui
                 .children_sorted(&root, sort as u8)
@@ -888,9 +1253,10 @@ mod tests {
         for node in other.nodes {
             ui.apply(Update::Nodes(vec![node]));
         }
-        for (parent, orders) in other.parents {
-            ui.apply(Update::Parent(parent, orders));
-        }
+        ui.apply(Update::Indexed {
+            nodes: vec![],
+            parents: other.parents,
+        });
         assert!(
             Arc::ptr_eq(&unchanged, &ui.children[&root][0]),
             "unrelated parent order remains shared"

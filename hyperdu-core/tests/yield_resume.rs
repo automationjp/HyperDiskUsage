@@ -96,3 +96,66 @@ fn follow_links_still_dedupes_a_real_revisit() {
         "the symlinked directory must be counted once, not twice"
     );
 }
+
+/// Small read windows must preserve resume cookies even when long names
+/// span many kernel reads. Check every byte and progress value, not only
+/// the file count.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+#[test]
+fn short_read_windows_preserve_mixed_name_totals_and_progress() {
+    use std::sync::Arc;
+
+    use hyperdu_core::{CompatMode, ProgressCounters};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut logical = 0;
+    for i in 0..1025u64 {
+        let name = format!("x{i:04}{}", "q".repeat(if i % 2 == 0 { 250 } else { 0 }));
+        fs::write(path.join(name), vec![0u8; (i % 31) as usize]).unwrap();
+        logical += i % 31;
+    }
+    for compat_mode in [CompatMode::HyperDU, CompatMode::GnuStrict] {
+        let mut baseline = None;
+        for every in [0, 7, 32, 101, 513] {
+            let counters = Arc::new(ProgressCounters::default());
+            let opt = Options {
+                threads: 4,
+                follow_links: true,
+                compat_mode,
+                progress_counters: Some(counters.clone()),
+                ..Options::default()
+            };
+            opt.dir_yield_every.store(every, Ordering::Relaxed);
+            let total = scan_directory(path, &opt).unwrap()[path];
+            assert_eq!((total.files, total.logical), (1025, logical));
+            assert_eq!(opt.error_count.load(Ordering::Relaxed), 0);
+            let actual = (total.physical, counters.bytes.load(Ordering::Relaxed));
+            assert_eq!(actual, *baseline.get_or_insert(actual));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn filtered_slices_preserve_sparse_and_dense_results() {
+    let dir = dir_with_files(2048);
+    for (pattern, files) in [("absent", 2048), ("f00", 1048), ("/f0", 0), ("/f000", 1948)] {
+        let mut expected = None;
+        for every in [0, 7, 32, 101] {
+            let opt = Options {
+                threads: 2,
+                exclude_contains: vec![pattern.to_owned()],
+                getdents_buf_bytes: 128 * 1024,
+                ..Options::default()
+            };
+            opt.dir_yield_every.store(every, Ordering::Relaxed);
+            let result = scan_directory(dir.path(), &opt).unwrap();
+            let stat = result[dir.path()];
+            assert_eq!(stat.files, files);
+            let counts = (stat.logical, stat.physical, stat.files);
+            assert_eq!(counts, *expected.get_or_insert(counts));
+            assert_eq!(opt.error_count.load(Ordering::Relaxed), 0);
+        }
+    }
+}

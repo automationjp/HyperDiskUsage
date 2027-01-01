@@ -31,11 +31,71 @@ mod batching {
     }
 
     #[test]
+    fn a_single_nonzero_byte_cannot_hide_in_an_empty_slot() {
+        let mut vol = volume(with_metadata_records(vec![vec![0; RECORD]], 5));
+        let start = MFT_LCN as usize * CLUSTER + 16 * RECORD;
+        for pos in 0..RECORD {
+            vol.0[start + pos] = 1;
+            let mut reader = MftReader::open(&mut vol).unwrap();
+            assert!(reader.entries().is_empty());
+            assert!(!reader.is_complete(), "nonzero byte at {pos}");
+            vol.0[start + pos] = 0;
+        }
+    }
+
+    #[test]
     fn valid_inactive_and_zero_slots_are_not_read_failures() {
         let vol = volume(with_metadata_records(vec![blank_record(0, 0)], 5));
         let mut reader = MftReader::open(vol).unwrap();
         assert!(reader.entries().is_empty());
         assert!(reader.is_complete());
+    }
+
+    #[test]
+    fn sector_reads_only_stage_misaligned_ranges() {
+        let bytes: Vec<_> = (0..3 * 4096).map(|i| (i % 251) as u8).collect();
+        for sector in [512usize, 4096] {
+            for (offset, len) in [
+                (sector, 2 * sector),
+                (sector + 1, sector),
+                (sector, sector - 1),
+                (sector - 1, 2),
+            ] {
+                let mut buf = vec![0; len];
+                let caller = buf.as_ptr();
+                let direct = offset % sector == 0 && len % sector == 0;
+                assert!(read_sectors(
+                    offset as u64,
+                    sector as u64,
+                    &mut buf,
+                    |start, dst| {
+                        let start = start as usize;
+                        assert_eq!(start, offset - offset % sector);
+                        assert_eq!(dst.len(), (offset + len).next_multiple_of(sector) - start);
+                        assert_eq!(dst.as_ptr() == caller, direct);
+                        dst.copy_from_slice(&bytes[start..start + dst.len()]);
+                        true
+                    }
+                ));
+                assert_eq!(buf, bytes[offset..offset + len]);
+            }
+        }
+    }
+
+    #[test]
+    fn sector_reads_propagate_failure_and_reject_overflow_before_io() {
+        let mut buf = [0; SECTOR];
+        for offset in [0, 1] {
+            assert!(!read_sectors(offset, SECTOR as u64, &mut buf, |_, dst| {
+                dst[0] = 1;
+                false
+            }));
+        }
+        for offset in [u64::MAX, u64::MAX - SECTOR as u64] {
+            assert!(!read_sectors(offset, SECTOR as u64, &mut buf, |_, _| {
+                panic!("wrapped sector range")
+            }));
+        }
     }
 
     struct Counted<S> {
@@ -111,6 +171,42 @@ mod batching {
     }
 
     #[test]
+    fn fragmented_run_lookups_handle_rewinds_and_random_extension_reads() {
+        let mut vol = large_volume(36);
+        let start = MFT_LCN as usize * CLUSTER;
+        let mft = &mut vol.0[start..start + RECORD];
+        // Metadata stays in clusters 4..8. The next four clusters are
+        // reached in reverse physical order, followed by cluster 12.
+        let runs = [
+            0x11, 4, 4, 0x11, 1, 7, 0x11, 1, 255, 0x11, 1, 255, 0x11, 1, 255, 0x11, 1, 4, 0,
+        ];
+        mft[128..128 + runs.len()].copy_from_slice(&runs);
+        mft[68..72].copy_from_slice(&88u32.to_le_bytes());
+        set_used(mft, 152);
+        for limit in [0, SECTOR, 3 * RECORD, 1024 * 1024] {
+            let mut reader = MftReader::open(MemVolume(vol.0.clone())).unwrap();
+            reader.window.limit = limit;
+            for (number, physical) in [
+                (16, 28),
+                (20, 24),
+                (31, 19),
+                (32, 32),
+                (19, 31),
+                (25, 21),
+                (16, 28),
+            ] {
+                let entry = reader.entry(number).unwrap();
+                assert_eq!(entry.name, format!("file-{physical}"));
+                assert_eq!(entry.sizes.real_size, physical);
+                assert!(reader.read_record(16).is_some());
+                assert!(reader.read_record(35).is_some());
+            }
+            assert!(reader.read_record(36).is_none());
+            assert!(reader.is_complete());
+        }
+    }
+
+    #[test]
     fn a_split_record_follows_the_next_extent_and_fixups_never_mutate_cache() {
         let mut boot = boot_sector();
         boot[13] = 1; // 512-byte clusters, 1024-byte records.
@@ -136,6 +232,29 @@ mod batching {
         }
     }
 
+    #[test]
+    fn reused_record_survives_extension_reads_and_discards_partial_slots() {
+        let (base, ext) = data_extension_fixture(true);
+        let records = vec![
+            base,
+            ext,
+            vec![0; RECORD],
+            file_record(ROOT_RECORD, "after", 4096, 73, 1),
+        ];
+        let mut vol = volume(with_metadata_records(records, 5));
+        // The final record's first sector looks valid, but its tail is unreadable.
+        vol.0.truncate(vol.0.len() - SECTOR);
+        for limit in [0, SECTOR, 1024 * 1024] {
+            let mut reader = MftReader::open(MemVolume(vol.0.clone())).unwrap();
+            reader.window.limit = limit;
+            let entries = reader.entries();
+            assert!(!reader.is_complete());
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "extents");
+            assert_eq!(entries[0].sizes.allocated_size, 3 * CLUSTER as u64);
+        }
+    }
+
     struct PartialFailure(MemVolume);
     impl VolumeSource for PartialFailure {
         fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
@@ -153,6 +272,29 @@ mod batching {
         let volume = large_volume(20);
         let mut reader = MftReader::open(PartialFailure(volume)).unwrap();
         assert_eq!(reader.entries().len(), 4);
+        assert!(reader.is_complete());
+    }
+
+    #[test]
+    fn failed_refill_cannot_expose_partial_bytes_at_the_previous_offset() {
+        struct PartialRefill(MemVolume);
+
+        impl VolumeSource for PartialRefill {
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
+                if offset == MFT_LCN * CLUSTER as u64 + 18 * RECORD as u64 && buf.len() > RECORD {
+                    buf[..SECTOR].fill(0xA5);
+                    return false;
+                }
+                self.0.read_at(offset, buf)
+            }
+        }
+
+        let mut reader = MftReader::open(PartialRefill(large_volume(20))).unwrap();
+        reader.window.limit = RECORD * 2;
+        let first = reader.entry(16).unwrap();
+        assert_eq!(reader.entry(18).unwrap().name, "file-18");
+        assert_eq!(reader.entry(16), Some(first));
+        assert_eq!(reader.entry(19).unwrap().name, "file-19");
         assert!(reader.is_complete());
     }
 

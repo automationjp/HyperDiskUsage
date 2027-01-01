@@ -57,6 +57,7 @@ pub(super) struct DirState {
 }
 
 impl DirState {
+    #[cfg(test)]
     pub fn new(dir: &Path, opt: &Options) -> Self {
         Self::with_open_path(dir, opt, super::path::to_wide_for_open(dir))
     }
@@ -94,6 +95,7 @@ impl DirState {
 
     /// Whether the backend must resolve the directory's own identity
     /// (volume serial, plus file id when cycle detection is active).
+    #[cfg(any(target_env = "msvc", test))]
     pub fn needs_identity(&self, opt: &Options) -> bool {
         crate::follows_links(opt) || (self.dedupe && self.volume == 0)
     }
@@ -366,6 +368,7 @@ pub(super) fn compressed_size_by_path(wide_nul: &[u16]) -> Option<u64> {
 
 /// Report a failed NT call. An NTSTATUS is not an errno and must not be passed
 /// off as one, so it is reported as a formatted message instead.
+#[cfg(target_env = "msvc")]
 pub(super) fn report_nt_status(opt: &Options, dir: &Path, call: &str, status: i32) {
     crate::error_handling::report_error(
         opt,

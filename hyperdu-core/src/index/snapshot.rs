@@ -2,7 +2,7 @@
 //! database writes and no watcher claim: a snapshot is always stale.
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,7 +29,11 @@ impl Index {
         if options.cancel.load(Ordering::Relaxed) {
             bail!("snapshot cancelled");
         }
-        let totals = crate::scan_directory(&root, &options)?;
+        let direct = crate::scan_direct_entries(
+            &root,
+            &options,
+            Arc::new(crate::scanner::platform_scanner()),
+        )?;
         if options.cancel.load(Ordering::Relaxed) {
             bail!("snapshot cancelled");
         }
@@ -39,17 +43,16 @@ impl Index {
         if before != directory_key(&root)? {
             bail!("root identity changed during scan");
         }
-        let mut identities = HashMap::with_capacity(totals.len());
+        let mut identities = HashMap::with_capacity(direct.len());
         let mut index = Index::new();
-        index.entries.reserve(totals.len());
-        // Populate subtree totals directly, avoiding one O(depth) rollup per
-        // directory. Move the scan's paths into the temporary identity table
-        // so even a deep tree only needs one owned copy of each path.
-        for (path, stat) in totals {
+        index.entries.reserve(direct.len());
+        // Keep direct charges. Rolling up paths here and then subtracting
+        // every child from its parent would undo work on the same tree.
+        for (path, stat) in direct {
             if options.cancel.load(Ordering::Relaxed) {
                 bail!("snapshot cancelled");
             }
-            if !path.starts_with(&root) {
+            if !inside_snapshot_root(&path, &root) {
                 bail!("scan escaped snapshot root");
             }
             let key = directory_key(&path)?;
@@ -70,42 +73,50 @@ impl Index {
             {
                 bail!("directory identity alias; use separate roots for bind mounts");
             }
-            identities.insert(path, key);
+            // Hash the original bytes without reparsing components.
+            identities.insert(path.into_os_string(), key);
         }
-        if identities.get(&root) != Some(&before) {
+        if identities.get(root.as_os_str()) != Some(&before) {
             bail!("root missing from scan");
         }
         // The root is present and has no parent. The scan map has now been
         // consumed, so its allocation need not overlap the parent table.
         index.parents.reserve(identities.len() - 1);
         for (path, &key) in &identities {
+            if options.cancel.load(Ordering::Relaxed) {
+                bail!("snapshot cancelled");
+            }
             if path == &root {
                 continue;
             }
-            let parent = path
+            let parent = Path::new(path)
                 .parent()
-                .and_then(|p| identities.get(p))
+                .and_then(|p| identities.get(p.as_os_str()))
                 .context("missing snapshot parent")?;
-            let child = index.entries[&key];
-            let entry = index
-                .entries
-                .get_mut(parent)
-                .context("missing parent entry")?;
-            entry.own_bytes = entry
-                .own_bytes
-                .checked_sub(child.subtree_bytes)
-                .context("inconsistent byte totals")?;
-            entry.own_files = entry
-                .own_files
-                .checked_sub(child.subtree_files)
-                .context("inconsistent file totals")?;
             index.parents.insert(key, *parent);
         }
         drop(identities);
         index.generation = 1;
-        index.validate_loaded()?;
+        index.resolve_totals::<true>()?;
+        if options.cancel.load(Ordering::Relaxed) {
+            bail!("snapshot cancelled");
+        }
+        if before != directory_key(&root)? {
+            bail!("root identity changed while building snapshot");
+        }
         Ok((before, index))
     }
+}
+
+// The Linux walker appends names to one canonical absolute root. Check
+// its exact bytes at a component boundary without decoding the prefix on
+// every row. Only the filesystem root already ends with a separator.
+fn inside_snapshot_root(path: &Path, root: &Path) -> bool {
+    let root = root.as_os_str().as_bytes();
+    path.as_os_str()
+        .as_bytes()
+        .strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/") || root == b"/")
 }
 
 /// Stable directory identity within a mounted filesystem. Does not follow a
@@ -122,6 +133,32 @@ pub(super) fn directory_key(path: &Path) -> Result<DirKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_snapshot_matches_full_scan_at_every_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        for i in 0..48 {
+            let child = root.join(format!("p{}/d{i}/leaf", i % 7));
+            fs::create_dir_all(child.join("empty")).unwrap();
+            fs::write(child.join("data"), vec![0u8; 257 * i]).unwrap();
+        }
+        let (_, snapshot) = Index::scan_snapshot(&root, Arc::new(AtomicBool::new(false))).unwrap();
+        let path = temp.path().join("snapshot");
+        snapshot.save(&path).unwrap();
+        let saved = Index::load(&path).unwrap();
+        let full = crate::scan_directory(&root, &crate::Options::default()).unwrap();
+        assert_eq!(full.len(), saved.len());
+        for (dir, stat) in full {
+            let key = directory_key(&dir).unwrap();
+            assert_eq!(
+                saved.subtree_total(key),
+                Some((stat.physical, stat.files, Freshness::Stale)),
+                "{}",
+                dir.display()
+            );
+        }
+    }
 
     #[test]
     fn snapshot_separates_own_and_descendant_charges_and_keeps_empty_siblings() {
@@ -166,6 +203,48 @@ mod tests {
             assert_eq!((entry.own_bytes, entry.own_files), own);
             assert_eq!((entry.subtree_bytes, entry.subtree_files), subtree);
             assert_eq!(entry.state, Freshness::Stale);
+        }
+    }
+
+    #[test]
+    fn canonical_root_prefix_must_end_at_a_component_boundary() {
+        for root in ["/", "/work/a"] {
+            let root = Path::new(root);
+            for path in [
+                "/",
+                "/work/a",
+                "/work/a/b",
+                "/work/abc",
+                "/work/b",
+                "relative",
+            ] {
+                let path = Path::new(path);
+                assert_eq!(inside_snapshot_root(path, root), path.starts_with(root));
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_root_and_non_utf8_siblings_retain_distinct_parent_links() {
+        use std::ffi::OsStr;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let a = root.join(OsStr::from_bytes(b"dir-\xfe"));
+        let b = root.join(OsStr::from_bytes(b"dir-\xff"));
+        for parent in [&a, &b] {
+            fs::create_dir_all(parent.join("leaf")).unwrap();
+        }
+        let (root_key, index) =
+            Index::scan_snapshot(&root.join("."), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(index.len(), 5);
+        for parent in [&a, &b] {
+            let key = directory_key(parent).unwrap();
+            assert_eq!(index.parent_of(key), Some(root_key));
+            assert_eq!(
+                index.parent_of(directory_key(&parent.join("leaf")).unwrap()),
+                Some(key)
+            );
         }
     }
 }

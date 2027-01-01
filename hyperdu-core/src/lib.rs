@@ -850,40 +850,75 @@ pub fn scan_roots(roots: &[PathBuf], opt: &Options) -> Vec<(PathBuf, Result<Stat
             .collect();
     }
 
-    // Group by device, preserving the caller's order within each group.
-    let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
-    for (i, r) in roots.iter().enumerate() {
-        let dev = platform::filesystem_id(r);
-        match groups.iter_mut().find(|(d, _)| *d == dev && dev != 0) {
-            Some((_, idx)) => idx.push(i),
-            // Device 0 means "unknown", and two unknowns are not known to be
-            // the same device, so each gets its own group.
-            None => groups.push((dev, vec![i])),
-        }
-    }
+    let groups = root_groups(
+        roots.iter().map(|r| platform::filesystem_id(r)),
+        effective_threads(opt),
+    );
+    scan_groups(roots, groups, |root| scan_directory(root, opt))
+}
 
+/// Preserve input order within each device. Roots without an identity (e.g.
+/// missing paths) can overlap, but must not start one OS thread per error.
+fn root_groups(devices: impl Iterator<Item = u64>, max_unknown: usize) -> Vec<Vec<usize>> {
+    let mut known: HashMap<u64, usize> = HashMap::default();
+    let mut unknown = Vec::new();
+    let mut next = 0;
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, dev) in devices.enumerate() {
+        let lane = if dev != 0 {
+            *known.entry(dev).or_insert(groups.len())
+        } else {
+            if unknown.len() < max_unknown {
+                unknown.push(groups.len());
+            }
+            let lane = unknown[next];
+            next = (next + 1) % max_unknown;
+            lane
+        };
+        if lane == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[lane].push(i);
+    }
+    groups
+}
+
+fn scan_groups(
+    roots: &[PathBuf],
+    groups: Vec<Vec<usize>>,
+    scan: impl Fn(&Path) -> Result<StatMap> + Sync,
+) -> Vec<(PathBuf, Result<StatMap>)> {
+    if groups.len() == 1 {
+        // Common case: do not start a coordinator thread just to join it.
+        return roots
+            .iter()
+            .map(|root| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan(root)))
+                    .unwrap_or_else(|_| Err(anyhow!("scan for {} failed", root.display())));
+                (root.clone(), result)
+            })
+            .collect();
+    }
     let mut out: Vec<Option<Result<StatMap>>> = (0..roots.len()).map(|_| None).collect();
     std::thread::scope(|scope| {
+        let scan = &scan;
         let handles: Vec<_> = groups
-            .iter()
-            .map(|(_, idx)| {
-                scope.spawn(move || {
-                    idx.iter()
-                        .map(|&i| (i, scan_directory(&roots[i], opt)))
+            .into_iter()
+            .map(|indices| {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    indices
+                        .into_iter()
+                        .map(|i| (i, scan(&roots[i])))
                         .collect::<Vec<_>>()
                 })
             })
             .collect();
-        for h in handles {
-            // A worker thread panicking must not lose the other groups'
-            // results, so the failure is reported per root instead.
-            match h.join() {
-                Ok(results) => {
-                    for (i, r) in results {
-                        out[i] = Some(r);
-                    }
+        for handle in handles.into_iter().flatten() {
+            // A failed group must not hide results from the remaining devices.
+            if let Ok(results) = handle.join() {
+                for (i, r) in results {
+                    out[i] = Some(r);
                 }
-                Err(_) => return,
             }
         }
     });
@@ -897,6 +932,60 @@ pub fn scan_roots(roots: &[PathBuf], opt: &Options) -> Vec<(PathBuf, Result<Stat
             (r, res)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_devices_share_a_bounded_number_of_lanes() {
+        let groups = root_groups([1, 0, 2, 0, 1, 0, 2, 0, 0].into_iter(), 2);
+        assert_eq!(groups, [vec![0, 4], vec![1, 5, 8], vec![2, 6], vec![3, 7]]);
+        assert_eq!(root_groups(std::iter::repeat_n(0, 10000), 3).len(), 3);
+    }
+
+    #[test]
+    fn one_device_uses_the_calling_thread_and_preserves_input_order() {
+        let caller = std::thread::current().id();
+        let roots = ["second", "first", "second"].map(PathBuf::from);
+        let groups = root_groups([11, 11, 11].into_iter(), 2);
+        let result = scan_groups(&roots, groups, |_| {
+            assert_eq!(std::thread::current().id(), caller);
+            Ok(StatMap::default())
+        });
+        for ((path, result), expected) in result.into_iter().zip(roots) {
+            assert_eq!(path, expected);
+            assert!(result.is_ok());
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_failed_inline_scan_preserves_the_other_roots() {
+        let roots = ["bad", "ok"].map(PathBuf::from);
+        let groups = root_groups([1, 1].into_iter(), 2);
+        let result = scan_groups(&roots, groups, |path| {
+            assert_ne!(path, Path::new("bad"));
+            Ok(StatMap::default())
+        });
+        assert!(result[0].1.is_err());
+        assert!(result[1].1.is_ok());
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panicked_group_cannot_discard_other_devices() {
+        let roots = ["bad", "ok", "also-ok"].map(PathBuf::from);
+        let groups = root_groups([1, 2, 2].into_iter(), 2);
+        let result = scan_groups(&roots, groups, |path| {
+            assert_ne!(path, Path::new("bad"));
+            Ok(StatMap::default())
+        });
+        assert!(result[0].1.is_err());
+        assert!(result[1].1.is_ok());
+        assert!(result[2].1.is_ok());
+    }
 }
 
 /// Whether the MFT backend's platform, privilege and root preconditions apply.
@@ -934,8 +1023,84 @@ pub fn scan_directory(root: impl AsRef<Path>, opt: &Options) -> Result<StatMap> 
         return Ok(StatMap::default());
     }
 
+    // A synchronous, one-worker native scan has nothing to overlap with
+    // a new thread. Keep callbacks, custom scanners and CPU affinity on
+    // their usual worker threads. Bound scratch retained on the caller.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if effective_threads(opt) == 1
+        && opt.progress_callback.is_none()
+        && opt.progress_sample_callback.is_none()
+        && opt.error_report.is_none()
+        && opt.getdents_buf_bytes <= 128 * 1024
+        && pin_cpu_count() == 0
+    {
+        if !root.exists() {
+            return Err(anyhow!("root does not exist: {}", root.display()));
+        }
+        let (options, workers, sched) = prepare_scan(root, opt, 1);
+        let direct = run_worker(
+            0,
+            &workers[0],
+            &sched,
+            &options,
+            &AtomicU64::new(0),
+            &crate::scanner::platform_scanner(),
+            WorkerControl::default(),
+        );
+        return Ok(rollup::rollup_child_to_parent(direct));
+    }
     let scanner = Arc::new(crate::scanner::platform_scanner());
     scan_directory_with(root, opt, scanner)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+#[test]
+fn single_worker_native_scan_matches_threaded_results_and_keeps_callbacks_off_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("child");
+    std::fs::create_dir(&sub).unwrap();
+    for n in 0..257 {
+        std::fs::write(sub.join(format!("item-{n}")), b"payload").unwrap();
+    }
+    std::fs::hard_link(sub.join("item-0"), sub.join("alias")).unwrap();
+    for size in [128 * 1024, 4096] {
+        let opt = Options {
+            threads: 1,
+            getdents_buf_bytes: size,
+            ..Default::default()
+        };
+        opt.dir_yield_every.store(17, Ordering::Relaxed);
+        let native = scan_directory(dir.path(), &opt).unwrap();
+        let threaded = scan_directory_with(
+            dir.path(),
+            &opt,
+            Arc::new(crate::scanner::platform_scanner()),
+        )
+        .unwrap();
+        assert_eq!(native.len(), 2);
+        assert_eq!(native.len(), threaded.len());
+        for (path, row) in native {
+            let other = threaded[&path];
+            assert_eq!(
+                (row.files, row.logical, row.physical),
+                (257, 257 * 7, other.physical)
+            );
+            assert_eq!((other.files, other.logical), (257, 257 * 7));
+        }
+    }
+    let caller = std::thread::current().id();
+    let off_thread = Arc::new(AtomicBool::new(false));
+    let flag = off_thread.clone();
+    let opt = Options {
+        threads: 1,
+        progress_every: 1,
+        progress_callback: Some(Arc::new(move |_| {
+            flag.store(std::thread::current().id() != caller, Ordering::Relaxed);
+        })),
+        ..Default::default()
+    };
+    scan_directory(dir.path(), &opt).unwrap();
+    assert!(off_thread.load(Ordering::Relaxed));
 }
 
 /// Deliver a whole scan or completed child subtrees using the same native scanner.
@@ -1082,7 +1247,14 @@ fn prepare_options(root: &Path, opt: &Options, threads: usize) -> Arc<Options> {
     // needs the inode map. Leaving it unallocated made the dedupe silently do
     // nothing, so a tree with hardlinks reported more bytes than `du`.
     if !compiled.count_hardlinks && compiled.inode_cache.is_none() {
-        compiled.inode_cache = Some(Arc::new(DashMap::with_capacity(1024)));
+        // Unix checks the link count first. Most scans never insert a
+        // single inode, so allocate each shard's buckets on first use.
+        // Windows may need an identity for every file.
+        #[cfg(unix)]
+        let cache = DashMap::new();
+        #[cfg(not(unix))]
+        let cache = DashMap::with_capacity(1024);
+        compiled.inode_cache = Some(Arc::new(cache));
     }
     #[cfg(windows)]
     if !compiled.count_hardlinks || compiled.one_file_system {
@@ -1213,10 +1385,31 @@ fn run_worker(
     local_map
 }
 
-fn merge_into(acc: &mut StatMap, part: StatMap) {
+fn merge_into(acc: &mut StatMap, mut part: StatMap) {
     if acc.is_empty() {
         *acc = part;
         return;
+    }
+    if part.len() > acc.capacity() {
+        // When a later worker owns most directories, checking and inserting
+        // the smaller table costs two lookups per earlier path. Avoid taking
+        // over a sparsely populated table from a custom scanner.
+        let earlier = acc.len();
+        if earlier <= part.len() / 2
+            && part.capacity() <= part.len().saturating_mul(2)
+            && acc.keys().all(|path| {
+                // Path equality ignores separators and some "." components.
+                // Keep the first spelling seen by callers and reports.
+                part.get_key_value(path)
+                    .is_none_or(|(later, _)| path.as_os_str() == later.as_os_str())
+            })
+        {
+            std::mem::swap(acc, &mut part);
+        } else {
+            // The union must contain at least part.len() keys. Reserving for
+            // their sum can double the table even if every key overlaps.
+            acc.reserve(part.len() - earlier);
+        }
     }
     for (k, v) in part {
         acc.entry(k).or_default().add(&v);
@@ -1271,19 +1464,60 @@ pub fn scan_directory_with(
     opt: &Options,
     scanner: Arc<dyn FileSystemScanner>,
 ) -> Result<StatMap> {
+    scan_direct_entries(root.as_ref(), opt, scanner).map(rollup::rollup_child_to_parent)
+}
+
+/// Return just the root row that [`scan_directory`] would report.
+///
+/// A missing row (for example after cancellation) is distinct from an empty
+/// directory. The walk, link deduplication, progress and error reporting are
+/// unchanged. Summing the native scanner's direct charges avoids resolving
+/// and retaining every intermediate parent total.
+pub fn scan_directory_total(root: impl AsRef<Path>, opt: &Options) -> Result<Option<Stat>> {
+    let root = root.as_ref();
+    // Preserve the MFT fallback and the synchronous one-worker path.
+    if opt.use_mft || effective_threads(opt) == 1 {
+        return scan_directory(root, opt).map(|map| map.get(root).copied());
+    }
+    if opt.cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let direct = scan_direct_entries(root, opt, Arc::new(crate::scanner::platform_scanner()))?;
+    if !direct.contains_key(root) {
+        return Ok(None);
+    }
+    let mut total = Stat::default();
+    for row in direct.values() {
+        total.add(row);
+    }
+    Ok(Some(total))
+}
+
+/// Keep the workers' direct charges for consumers which already aggregate
+/// by directory identity. Public scan results always include descendants.
+fn scan_direct_entries(
+    root: &Path,
+    opt: &Options,
+    scanner: Arc<dyn FileSystemScanner>,
+) -> Result<StatMap> {
     #[cfg(any(feature = "prof-tracy", feature = "prof-puffin"))]
     profiling::scope!("scan_directory");
-    let root = root.as_ref().to_path_buf();
     if !root.exists() {
         return Err(anyhow!("root does not exist: {}", root.display()));
     }
 
     let threads = effective_threads(opt);
     let total_files = Arc::new(AtomicU64::new(0));
-    let (options, workers, sched) = prepare_scan(&root, opt, threads);
+    let (options, workers, sched) = prepare_scan(root, opt, threads);
 
     let mut handles = Vec::with_capacity(threads);
     for (i, local) in workers.into_iter().enumerate() {
+        // The root is already pending. Every job publishes its children
+        // before finishing, so zero is terminal for this one-shot scan.
+        // Still join all workers already launched and merge their results.
+        if sched.is_finished() || options.cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let sched = sched.clone();
         let options = options.clone();
         let total_files = total_files.clone();
@@ -1313,7 +1547,7 @@ pub fn scan_directory_with(
         merge_into(&mut merged, h.join().unwrap_or_default());
     }
 
-    Ok(rollup::rollup_child_to_parent(merged))
+    Ok(merged)
 }
 
 /// Experimental rayon-based internal scheduler. Uses a rayon thread-pool with `opt.threads`
@@ -1422,6 +1656,84 @@ pub(crate) fn wname_matches(name: &[u16], opt: &Options) -> bool {
 mod tests {
     use super::*;
 
+    fn worker_map(first: usize, count: usize, files: u64) -> StatMap {
+        let mut map = StatMap::with_capacity(count);
+        for i in first..first + count {
+            map.insert(
+                PathBuf::from(format!("root/dir-{i}")),
+                Stat {
+                    files,
+                    logical: files * 3,
+                    physical: files * 8,
+                },
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn skewed_merges_preserve_all_fields_in_both_orders() {
+        for reverse in [false, true] {
+            let mut parts = [worker_map(0, 8, 1), worker_map(4, 128, 2)];
+            if reverse {
+                parts.reverse();
+            }
+            let mut merged = StatMap::default();
+            for part in parts {
+                merge_into(&mut merged, part);
+            }
+            merge_into(&mut merged, StatMap::default());
+            assert_eq!(merged.len(), 132);
+            for i in 0..132 {
+                let files = u64::from(i < 8) + 2 * u64::from(i >= 4);
+                let s = merged[&PathBuf::from(format!("root/dir-{i}"))];
+                assert_eq!(
+                    (s.files, s.logical, s.physical),
+                    (files, 3 * files, 8 * files)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn later_larger_maps_keep_the_first_spelling_of_equal_paths() {
+        for first in ["root//dir-0", "root/./dir-0", "root/dir-0/"] {
+            let mut merged = StatMap::default();
+            merged.insert(PathBuf::from(first), Stat::default());
+            for count in [64, 512] {
+                merge_into(&mut merged, worker_map(0, count, 1));
+            }
+            let (path, stat) = merged.get_key_value(Path::new("root/dir-0")).unwrap();
+            assert_eq!(path.as_os_str(), first);
+            assert_eq!(stat.files, 2);
+            assert_eq!(merged.len(), 512);
+        }
+    }
+
+    #[test]
+    fn overlapping_worker_maps_do_not_reserve_for_duplicate_keys() {
+        // Leave one slot free so growth cannot be an implementation detail
+        // of looking up a key in a completely full hash table.
+        let count = StatMap::with_capacity(256).capacity() - 1;
+        for earlier in [8, count] {
+            let mut merged = worker_map(0, earlier, 1);
+            let later = worker_map(0, count, 2);
+            let limit = later.capacity();
+            merge_into(&mut merged, later);
+            assert_eq!(merged.len(), count);
+            assert_eq!(merged.capacity(), limit);
+            assert_eq!(merged[Path::new("root/dir-0")].files, 3);
+        }
+
+        let mut merged = worker_map(0, 8, 1);
+        let mut sparse = worker_map(0, count, 2);
+        sparse.reserve(count * 8);
+        let oversized = sparse.capacity();
+        merge_into(&mut merged, sparse);
+        assert_eq!(merged.len(), count);
+        assert!(merged.capacity() < oversized);
+    }
+
     #[cfg(windows)]
     #[test]
     fn preparation_refreshes_volume_and_cache_for_each_scan() {
@@ -1456,6 +1768,29 @@ mod tests {
         assert!(follow.windows_root_volume.is_none());
         assert!(!follow.windows_root_ntfs);
         assert!(follow.visited_dirs.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inode_buckets_are_lazy_and_caller_supplied_maps_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let opt = Options {
+            count_hardlinks: false,
+            ..Default::default()
+        };
+        let prepared = prepare_options(dir.path(), &opt, 1);
+        let cache = prepared.inode_cache.as_ref().unwrap();
+        assert_eq!(cache.capacity(), 0);
+        assert!(!common_ops::hardlink_candidate(&prepared, 1));
+        assert!(common_ops::hardlink_candidate(&prepared, 2));
+        assert!(!common_ops::check_hardlink_duplicate(&prepared, 4, 17));
+        assert!(common_ops::check_hardlink_duplicate(&prepared, 4, 17));
+        assert!(!common_ops::check_hardlink_duplicate(&prepared, 5, 17));
+        assert!(common_ops::hardlink_candidate(&prepared, 0));
+        let reused = prepare_options(dir.path(), &prepared, 2);
+        assert!(Arc::ptr_eq(cache, reused.inode_cache.as_ref().unwrap()));
+        let fresh = prepare_options(dir.path(), &opt, 2);
+        assert!(fresh.inode_cache.as_ref().unwrap().is_empty());
     }
 
     #[test]
