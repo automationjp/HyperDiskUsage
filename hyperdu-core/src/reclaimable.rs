@@ -14,7 +14,7 @@ use std::{
     time::SystemTime,
 };
 
-use crate::{scan_directory, Options};
+use crate::{scan_directory_total, Options};
 
 /// A directory of regenerable output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,13 +159,8 @@ pub fn find(
     let now = SystemTime::now();
     let mut out: Vec<Candidate> = found
         .into_iter()
-        .filter_map(|(path, kind)| measure(&path, kind, now))
-        .filter(|c| c.size_bytes >= min_size_bytes)
-        .filter(|c| match unused_for_days {
-            // Unknown age fails the filter: a caller asking for "idle for 7
-            // days" wants a guarantee, and we cannot give one here.
-            Some(threshold) => c.idle_days.is_some_and(|days| days >= threshold),
-            None => true,
+        .filter_map(|(path, kind)| {
+            measure(path, kind, now, min_size_bytes, unused_for_days, scan_size)
         })
         .collect();
 
@@ -238,21 +233,51 @@ fn classify(path: &Path, name: &str) -> Option<Kind> {
     }
 }
 
-fn measure(path: &Path, kind: Kind, now: SystemTime) -> Option<Candidate> {
-    let opt = Options::default();
-    let stats = scan_directory(path, &opt).ok()?;
-    // The scan returns per-directory rows; the root row carries the rolled-up
-    // total for the whole subtree.
-    let root = stats.get(path)?;
+fn scan_size(path: &Path) -> Option<(u64, u64)> {
+    scan_directory_total(path, &Options::default())
+        .ok()?
+        .map(|root| (root.physical, root.files))
+}
 
+fn measure(
+    path: PathBuf,
+    kind: Kind,
+    now: SystemTime,
+    min_size_bytes: u64,
+    unused_for_days: Option<u64>,
+    size: impl FnOnce(&Path) -> Option<(u64, u64)>,
+) -> Option<Candidate> {
+    let age = |modified| {
+        now.duration_since(modified)
+            .ok()
+            .map(|d| d.as_secs() / SECONDS_PER_DAY)
+    };
+    if let Some(min_days) = unused_for_days {
+        // The sample always includes the directory. A fresh directory
+        // cannot qualify, even if every file under it is older.
+        let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+        if age(modified)? < min_days {
+            return None;
+        }
+    }
+    let (size_bytes, files) = size(&path)?;
+    if size_bytes < min_size_bytes {
+        return None;
+    }
+    // Only a full post-scan sample can accept a candidate. A recent child,
+    // an update during measurement, or an unknown age must still exclude it.
+    let idle_days = newest_mtime(&path, MTIME_SAMPLE_DEPTH).and_then(age);
+    if let Some(min_days) = unused_for_days {
+        if idle_days? < min_days {
+            return None;
+        }
+    }
     Some(Candidate {
-        path: path.to_path_buf(),
+        path,
         kind,
-        size_bytes: root.physical,
-        files: root.files,
-        idle_days: newest_mtime(path, MTIME_SAMPLE_DEPTH)
-            .and_then(|newest| now.duration_since(newest).ok())
-            .map(|age| age.as_secs() / SECONDS_PER_DAY),
+        size_bytes,
+        files,
+        idle_days,
     })
 }
 
@@ -450,6 +475,21 @@ mod tests {
     }
 
     #[test]
+    fn candidate_size_matches_full_scan_for_nested_links_and_empty_directories() {
+        let dir = tree(&[".cargo-target/debug/deps/", ".cargo-target/info", ".venv/"]);
+        let target = dir.path().join(".cargo-target");
+        let object = target.join("debug/deps/lib.o");
+        fs::write(&object, [1; 8193]).unwrap();
+        fs::hard_link(&object, target.join("debug/lib.o")).unwrap();
+
+        for path in [target, dir.path().join(".venv")] {
+            let root = crate::scan_directory(&path, &Options::default()).unwrap()[&path];
+            assert_eq!(scan_size(&path), Some((root.physical, root.files)));
+        }
+        assert_eq!(scan_size(&dir.path().join("missing")), None);
+    }
+
+    #[test]
     fn every_kind_names_a_rebuild_command() {
         for kind in RULES.iter().map(|r| r.kind).chain([Kind::GradleCache]) {
             assert!(
@@ -506,5 +546,49 @@ mod tests {
     fn a_failed_directory_sample_does_not_use_its_own_old_timestamp() {
         let dir = tree(&["not-a-directory"]);
         assert!(newest_mtime(&dir.path().join("not-a-directory"), 2).is_none());
+    }
+
+    #[test]
+    fn a_recent_or_unknown_directory_never_runs_a_filtered_scan() {
+        let dir = tree(&[".venv/child"]);
+        let path = dir.path().join(".venv");
+        let now = newest_mtime(&path, MTIME_SAMPLE_DEPTH).unwrap();
+        for (root, days) in [(path.clone(), 1), (path.join("missing"), 0)] {
+            assert!(measure(root, Kind::PythonVenv, now, 0, Some(days), |_| {
+                panic!("a rejected candidate should not be walked")
+            })
+            .is_none());
+        }
+        let exact = measure(
+            path,
+            Kind::PythonVenv,
+            now + std::time::Duration::from_secs(SECONDS_PER_DAY),
+            32,
+            Some(1),
+            |_| Some((32, 1)),
+        )
+        .unwrap();
+        assert_eq!(
+            (exact.size_bytes, exact.files, exact.idle_days),
+            (32, 1, Some(1))
+        );
+    }
+
+    #[test]
+    fn age_filter_still_checks_children_after_size_measurement() {
+        use std::time::Duration;
+        let dir = tree(&[".venv/sub/data"]);
+        let path = dir.path().join(".venv");
+        let now = SystemTime::now() + Duration::from_secs(2 * SECONDS_PER_DAY);
+        let result = measure(path, Kind::PythonVenv, now, 0, Some(1), |root| {
+            fs::File::options()
+                .write(true)
+                .open(root.join("sub/data"))
+                .unwrap()
+                .set_modified(now)
+                .unwrap();
+            Some((1024, 1))
+        });
+        assert!(result.is_none());
     }
 }

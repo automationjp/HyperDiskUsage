@@ -6,6 +6,8 @@
 //! Moved out of the UI module unchanged: it is startup configuration, not
 //! rendering, and it was half the file.
 
+use std::path::PathBuf;
+
 use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
 
 use crate::i18n::Lang;
@@ -33,8 +35,9 @@ pub fn configure_fonts(ctx: &egui::Context, lang: Lang) {
     let (dirs, cjk_candidates, sc_candidates, emoji_candidates, ui_candidates, mono_candidates) =
         platform_font_candidates();
 
-    // Find first matches
-    let find_first = |names: &[&str]| find_font_in_dirs(&dirs, names);
+    // Share a single directory walk across all five fallback lists.
+    let files = collect_font_files(dirs);
+    let find_first = |names: &[&str]| find_font(&files, names);
 
     let ja = fontconfig_cjk("ja").or_else(|| find_first(&cjk_candidates));
     let sc = fontconfig_cjk("zh-cn").or_else(|| find_first(&sc_candidates));
@@ -266,15 +269,8 @@ fn fontconfig_cjk(_lang: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-fn find_font_in_dirs(dirs: &[std::path::PathBuf], names: &[&str]) -> Option<std::path::PathBuf> {
-    if dirs.is_empty() || names.is_empty() {
-        return None;
-    }
-    // Candidates are in priority order, so collect every file first and pick by
-    // name order; returning the first directory hit let meiryo/Yu Gothic UI win
-    // over Segoe UI and render `\` as `¥`.
-    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
-    let mut stack: Vec<std::path::PathBuf> = dirs.to_vec();
+fn collect_font_files(mut stack: Vec<PathBuf>) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
     let mut visited = 0usize;
     while let Some(p) = stack.pop() {
         if visited > 50_000 {
@@ -286,13 +282,23 @@ fn find_font_in_dirs(dirs: &[std::path::PathBuf], names: &[&str]) -> Option<std:
         };
         for ent in rd.flatten() {
             let path = ent.path();
-            if path.is_dir() {
+            let is_dir = match ent.file_type() {
+                Ok(ty) if !ty.is_symlink() => ty.is_dir(),
+                _ => path.is_dir(), // Keep following linked font directories.
+            };
+            if is_dir {
                 stack.push(path);
             } else if let Some(file) = path.file_name().and_then(|s| s.to_str()) {
                 files.push((file.to_ascii_lowercase(), path));
             }
         }
     }
+    files
+}
+
+fn find_font(files: &[(String, PathBuf)], names: &[&str]) -> Option<PathBuf> {
+    // Pick by name priority. Taking the first directory hit let meiryo/Yu Gothic UI
+    // win over Segoe UI and render `\` as `¥`.
     names.iter().find_map(|n| {
         let n = n.to_ascii_lowercase();
         files
@@ -304,7 +310,7 @@ fn find_font_in_dirs(dirs: &[std::path::PathBuf], names: &[&str]) -> Option<std:
 
 #[cfg(test)]
 mod tests {
-    use super::{configure_fonts, find_font_in_dirs};
+    use super::{collect_font_files, configure_fonts, find_font};
     use crate::i18n::Lang;
 
     /// Needs the machine's own CJK fonts, which CI runners lack, so it is run
@@ -342,7 +348,36 @@ mod tests {
         for name in ["a_meiryo.ttc", "z_segoeui.ttf"] {
             std::fs::write(dir.path().join(name), b"").unwrap();
         }
-        let found = find_font_in_dirs(&[dir.path().to_path_buf()], &["segoeui.ttf", "meiryo.ttc"]);
+        let files = collect_font_files(vec![dir.path().to_owned()]);
+        let found = find_font(&files, &["segoeui.ttf", "meiryo.ttc"]);
         assert_eq!(found.unwrap().file_name().unwrap(), "z_segoeui.ttf");
+    }
+
+    #[test]
+    fn independent_families_share_one_case_insensitive_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("fonts");
+        std::fs::create_dir(&nested).unwrap();
+        let ui = nested.join("prefix-UI.TTF");
+        let mono = dir.path().join("Mono.otf");
+        std::fs::write(&ui, b"").unwrap();
+        std::fs::write(&mono, b"").unwrap();
+        let files = collect_font_files(vec![dir.path().to_owned()]);
+        dir.close().unwrap();
+        assert_eq!(find_font(&files, &["missing", "ui.ttf"]), Some(ui));
+        assert_eq!(find_font(&files, &["MONO.OTF"]), Some(mono));
+        assert!(find_font(&files, &["absent.ttf"]).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_font_directories_are_still_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(target.path().join("ui.ttf"), b"").unwrap();
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+        let files = collect_font_files(vec![dir.path().to_owned()]);
+        assert_eq!(find_font(&files, &["ui.ttf"]), Some(link.join("ui.ttf")));
     }
 }

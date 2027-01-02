@@ -200,3 +200,45 @@ fn switching_language_rewords_a_message_already_on_screen() {
     screen.frame(Vec::new());
     assert!(screen.sees("已中止") && !screen.sees("中断しました"));
 }
+
+#[test]
+fn tree_expansion_and_scrolled_selection_follow_visible_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..64 {
+        let mut child = dir.path().join(format!("node-{i:02}"));
+        if i == 0 {
+            child.push("nested");
+        }
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("file"), [1]).unwrap();
+    }
+    let mut screen = Screen::new(App::default());
+    screen.app.params.mode = hyperdu_core::ScanMode::Batch;
+    screen.app.start_scan(dir.path().to_owned(), &screen.ctx);
+    screen.finish();
+    assert!(screen.app.complete);
+    assert!(!screen.sees("nested") && !screen.sees("node-63"));
+    screen.click("▸");
+    screen.frame(Vec::new());
+    assert!(screen.position("node-00").y < screen.position("nested").y);
+    assert!(screen.position("nested").y < screen.position("node-01").y);
+
+    // Only the tree moves. Its final row must still navigate to the underlying path.
+    screen.frame(vec![
+        Event::PointerMoved(screen.position("node-01")),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: Vec2::new(0.0, -4.0),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..8 {
+        screen.frame(Vec::new());
+    }
+    assert!(!screen.sees("nested"));
+    assert!(screen.sees("📁 node-01"));
+    // Moving and pressing in one frame would drag the scroll area.
+    screen.frame(vec![Event::PointerMoved(screen.position("node-63"))]);
+    screen.click("node-63");
+    assert_eq!(screen.app.current, dir.path().join("node-63"));
+}

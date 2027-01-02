@@ -28,9 +28,8 @@ pub(crate) use progress::ReadProgress;
 #[cfg(test)]
 use super::mft::build_path;
 use super::mft::{
-    allocated_clusters, apply_fixups, attr_type, distinct_links, namespace, parse_boot_sector,
-    parse_file_name, parse_record_header, parse_run_list, Attributes, DataSizes, FileName,
-    Geometry, Run,
+    allocated_clusters, apply_fixups, attr_type, namespace, parse_boot_sector, parse_file_name,
+    parse_record_header, parse_run_list, Attributes, DataSizes, FileName, Geometry, Run,
 };
 
 /// Somewhere MFT bytes can be read from: a volume handle in production, a
@@ -254,7 +253,8 @@ impl<S: VolumeSource> MftReader<S> {
     /// Returns `None` for an out-of-range, unreadable or torn record. Required
     /// extension callers must invalidate completeness on failure.
     pub(crate) fn read_record(&mut self, number: u64) -> Option<Vec<u8>> {
-        let mut buf = self.raw_record(number, false)?;
+        let mut buf = vec![0; self.geometry.record_size as usize];
+        self.raw_record(number, false, &mut buf)?;
         if !apply_fixups(&mut buf, self.geometry.bytes_per_sector) {
             return None;
         }
@@ -264,20 +264,32 @@ impl<S: VolumeSource> MftReader<S> {
     /// Extract the entry for a record, or `None` when it holds nothing the scan
     /// cares about (deleted or unnamed). Unreadable records invalidate completeness.
     pub(crate) fn entry(&mut self, number: u64) -> Option<Entry> {
-        let Some(mut rec) = self.raw_record(number, true) else {
+        let mut rec = vec![0; self.geometry.record_size as usize];
+        self.entry_with_buffer(number, &mut rec)
+    }
+
+    fn entry_with_buffer(&mut self, number: u64, rec: &mut [u8]) -> Option<Entry> {
+        if self.raw_record(number, true, rec).is_none() {
             self.complete = false;
             return None;
-        };
+        }
         // Allocated MFT capacity can contain uninitialized slots. Only an
         // entirely zero slot is accepted without a valid FILE header/fixups.
-        if rec.iter().all(|byte| *byte == 0) {
-            return None;
+        if rec.first() == Some(&0) {
+            // Compare full blocks to avoid a branch per byte on empty slots.
+            // Even a single nonzero trailing byte still requires validation.
+            let mut blocks = rec.chunks_exact(64);
+            if blocks.all(|block| block == [0; 64])
+                && blocks.remainder().iter().all(|&byte| byte == 0)
+            {
+                return None;
+            }
         }
-        if !apply_fixups(&mut rec, self.geometry.bytes_per_sector) {
+        if !apply_fixups(rec, self.geometry.bytes_per_sector) {
             self.complete = false;
             return None;
         }
-        let Some(header) = parse_record_header(&rec) else {
+        let Some(header) = parse_record_header(rec) else {
             self.complete = false;
             return None;
         };
@@ -286,10 +298,12 @@ impl<S: VolumeSource> MftReader<S> {
             return None;
         }
 
-        let mut names: Vec<FileName> = Vec::new();
+        let mut chosen: Option<FileName> = None;
+        let mut name_count = 0;
+        let mut mixed_parents = false;
         let mut source = SizeSource::default();
         let mut reparse_tag = None;
-        for attr in Attributes::new(&rec, &header) {
+        for attr in Attributes::new(rec, &header) {
             match attr.type_code {
                 attr_type::FILE_NAME if !attr.non_resident => {
                     let value =
@@ -298,15 +312,25 @@ impl<S: VolumeSource> MftReader<S> {
                         self.complete = false;
                         return None;
                     };
-                    // Lossy display names must never collapse distinct NTFS paths.
-                    let units = value[66..66 + usize::from(value[64]) * 2]
-                        .chunks_exact(2)
-                        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
-                    if !f.name.encode_utf16().eq(units) || f.namespace > namespace::WIN32_AND_DOS {
+                    if f.namespace > namespace::WIN32_AND_DOS {
                         self.complete = false;
                         return None;
                     }
-                    names.push(f);
+                    // DOS aliases contribute to the on-disk count, never to
+                    // attribution. Every name, even an alias, must parse.
+                    name_count += 1;
+                    if f.is_dos_alias() {
+                        continue;
+                    }
+                    if let Some(first) = &chosen {
+                        mixed_parents |= first.parent != f.parent;
+                        // Keep the first Win32-capable name. A POSIX-only
+                        // link is the fallback if no such name appears.
+                        if first.namespace != namespace::POSIX || f.namespace == namespace::POSIX {
+                            continue;
+                        }
+                    }
+                    chosen = Some(f);
                 }
                 attr_type::ATTRIBUTE_LIST => source.has_attribute_list = true,
                 // $REPARSE_POINT, resident REPARSE_DATA_BUFFER header.
@@ -326,12 +350,7 @@ impl<S: VolumeSource> MftReader<S> {
                 _ => {}
             }
         }
-        let links = distinct_links(&names);
-        let Some(chosen) = links
-            .iter()
-            .find(|f| f.namespace == namespace::WIN32 || f.namespace == namespace::WIN32_AND_DOS)
-            .or_else(|| links.first())
-        else {
+        let Some(chosen) = chosen else {
             self.complete = false;
             return None;
         };
@@ -353,13 +372,11 @@ impl<S: VolumeSource> MftReader<S> {
         // between folders. Incomplete/extension-resident link names also cannot
         // establish which folders own the bytes. Decline, never guess.
         // NTFS's on-disk count includes DOS aliases; only attribution excludes them.
-        if names.len() != usize::from(header.hard_link_count)
-            || links.iter().any(|name| name.parent != chosen.parent)
-        {
+        if name_count != usize::from(header.hard_link_count) || mixed_parents {
             self.complete = false;
             return None;
         }
-        let resolved = match self.data_streams(number, &rec, &header) {
+        let resolved = match self.data_streams(number, rec, &header) {
             Some(streams) => streams,
             None => {
                 self.complete = false;
@@ -379,7 +396,7 @@ impl<S: VolumeSource> MftReader<S> {
         Some(Entry {
             record: number,
             parent: chosen.parent,
-            name: chosen.name.clone(),
+            name: chosen.name,
             is_directory: header.is_directory,
             // Directories have no unnamed file stream; never use stale name sizes.
             sizes: sizes.unwrap_or_default(),
@@ -495,8 +512,7 @@ fn join_path(prefix: &str, rest: &str) -> std::path::PathBuf {
 pub(crate) struct WindowsVolume {
     handle: windows::Win32::Foundation::HANDLE,
     /// Reads on a volume handle must be aligned to the sector size and a whole
-    /// number of sectors long. MFT records are not, so reads are widened to
-    /// the enclosing sectors and the wanted bytes copied out.
+    /// number of sectors long. Widen only requests that need it.
     sector: u64,
 }
 
@@ -583,39 +599,52 @@ impl VolumeSource for WindowsVolume {
             System::IO::OVERLAPPED,
         };
 
-        // Widen to sector boundaries: a volume handle rejects anything else.
-        let start = offset - (offset % self.sector);
-        let end = (offset + buf.len() as u64).next_multiple_of(self.sector);
-        let span = (end - start) as usize;
-
-        let mut scratch = vec![0u8; span];
-        unsafe {
+        read_sectors(offset, self.sector, buf, |start, dst| unsafe {
             if SetFilePointerEx(self.handle, start as i64, None, FILE_BEGIN).is_err() {
                 return false;
             }
             let mut read = 0u32;
-            if ReadFile(
+            ReadFile(
                 self.handle,
-                Some(scratch.as_mut_slice()),
+                Some(dst),
                 Some(&mut read),
                 None::<*mut OVERLAPPED>,
             )
-            .is_err()
-            {
-                return false;
-            }
-            if (read as usize) < span {
-                return false;
-            }
-        }
-
-        let within = (offset - start) as usize;
-        let Some(slice) = scratch.get(within..within + buf.len()) else {
-            return false;
-        };
-        buf.copy_from_slice(slice);
-        true
+            .is_ok()
+                && read as usize == dst.len()
+        })
     }
+}
+
+/// Sequential windows normally span whole sectors. Let the volume fill them
+/// directly. A failed read may leave partial bytes, which callers discard.
+#[cfg(any(windows, test))]
+fn read_sectors(
+    offset: u64,
+    sector: u64,
+    buf: &mut [u8],
+    read: impl FnOnce(u64, &mut [u8]) -> bool,
+) -> bool {
+    let start = offset - offset % sector;
+    let Some(end) = offset
+        .checked_add(buf.len() as u64)
+        .and_then(|end| end.checked_next_multiple_of(sector))
+    else {
+        return false;
+    };
+    let Ok(span) = usize::try_from(end - start) else {
+        return false;
+    };
+    if span == buf.len() {
+        return read(start, buf);
+    }
+    let mut scratch = vec![0; span];
+    if !read(start, &mut scratch) {
+        return false;
+    }
+    let within = (offset - start) as usize;
+    buf.copy_from_slice(&scratch[within..within + buf.len()]);
+    true
 }
 
 /// Whether this process can open a volume handle at all.
@@ -1422,6 +1451,34 @@ mod tests {
         assert_eq!(entry.sizes.real_size, 3000);
         assert_eq!(entry.sizes.allocated_size, 4096);
         assert_eq!(entry.size_source.named_stream_bytes, 8192);
+    }
+
+    #[test]
+    fn unnamed_first_extent_is_retained_and_duplicate_streams_are_rejected() {
+        for duplicate in [false, true] {
+            let mut rec = blank_record(1, 1);
+            let p = push_file_name(&mut rec, 64, ROOT_RECORD, "streams");
+            let p = push_nonresident_data(&mut rec, p, 4096, 3000);
+            let p = named_data(&mut rec, p, "ads", 8192, 8000);
+            let end = if duplicate {
+                push_nonresident_data(&mut rec, p, 4096, 1000)
+            } else {
+                named_data(&mut rec, p, "more", 4096, 1000)
+            };
+            set_used(&mut rec, end as u32);
+            let mut reader = MftReader::open(volume(with_metadata_records(vec![rec], 5))).unwrap();
+            let entry = reader.entry(16);
+            if duplicate {
+                assert!(entry.is_none());
+                assert!(!reader.is_complete());
+            } else {
+                let entry = entry.unwrap();
+                assert_eq!(entry.sizes.real_size, 3000);
+                assert_eq!(entry.sizes.allocated_size, 4096);
+                assert_eq!(entry.size_source.named_stream_bytes, 12288);
+                assert!(reader.is_complete());
+            }
+        }
     }
 
     #[test]

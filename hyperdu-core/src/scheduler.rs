@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{fence, AtomicUsize, Ordering},
-        Condvar, Mutex,
+        Condvar, Mutex, MutexGuard,
     },
     time::Duration,
 };
@@ -115,7 +115,7 @@ impl Scheduler {
     /// second wave. At most one producer per worker can pass this check before
     /// publishing, so fewer than 3 * workers name batches can be outstanding.
     /// Ordinary directories never wait for space in the job queue.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn can_share_batch(&self) -> bool {
         self.pending.load(Ordering::SeqCst) < self.stealers.len().saturating_mul(2)
     }
@@ -181,6 +181,15 @@ impl Scheduler {
         !self.high.is_empty() || self.stealers.iter().any(|s| !s.is_empty())
     }
 
+    /// Check the queues and completion under the same lock that protects
+    /// notify_one / notify_all. A notification sent before we acquire the
+    /// lock is reflected in this check. A later one must wait until the
+    /// condvar releases the lock and starts waiting atomically.
+    fn park_guard(&self) -> Option<MutexGuard<'_, ()>> {
+        let guard = self.park.lock().unwrap_or_else(|e| e.into_inner());
+        (!self.is_finished() && !self.has_visible_work()).then_some(guard)
+    }
+
     /// Called when `find_job` returned `None`. Returns `false` when the scan is
     /// complete and the worker should exit; `true` when it should retry.
     pub fn wait_for_work(&self, backoff: &Backoff) -> bool {
@@ -194,12 +203,7 @@ impl Scheduler {
         // Park. Register as idle *before* re-checking so a concurrent push
         // (which checks `idle` after its push) cannot be missed.
         self.idle.fetch_add(1, Ordering::SeqCst);
-        if self.is_finished() || self.has_visible_work() {
-            self.idle.fetch_sub(1, Ordering::SeqCst);
-            return !self.is_finished();
-        }
-        {
-            let g = self.park.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(g) = self.park_guard() {
             let _ = self.cv.wait_timeout(g, PARK_TIMEOUT);
         }
         self.idle.fetch_sub(1, Ordering::SeqCst);
@@ -269,6 +273,36 @@ mod tests {
         }
         sched.finish_job();
         assert!(!sched.wait_for_work(&backoff));
+    }
+
+    #[test]
+    fn notification_before_the_wait_lock_skips_the_timeout() {
+        let workers = Scheduler::make_workers(2);
+        let sched = Scheduler::new(&workers);
+        sched.push_high(job("root", 0));
+        let mut next = 0;
+        let _root = sched.find_job(&workers[0], &mut next).unwrap();
+
+        // Reproduce the order deterministically. An idle worker observed
+        // empty queues, then a producer notified before it could lock and
+        // wait. Condvars do not remember that notification.
+        sched.idle.fetch_add(1, Ordering::SeqCst);
+        for high in [false, true] {
+            assert!(sched.park_guard().is_some());
+            if high {
+                sched.push_high(job("resume", 0));
+            } else {
+                sched.push_local(&workers[0], job("child", 1));
+            }
+            assert!(sched.park_guard().is_none());
+            let _child = sched.find_job(&workers[1], &mut next).unwrap();
+            sched.finish_job();
+        }
+        // Finishing the last job can also notify an empty condvar.
+        assert!(sched.park_guard().is_some());
+        sched.finish_job();
+        assert!(sched.park_guard().is_none());
+        sched.idle.fetch_sub(1, Ordering::SeqCst);
     }
 
     #[test]

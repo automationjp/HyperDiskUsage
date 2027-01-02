@@ -351,13 +351,16 @@ pub(crate) fn parse_file_name(value: &[u8]) -> Option<FileName> {
     let ns = *value.get(65)?;
 
     let name_bytes = value.get(66..66 + name_len * 2)?;
-    let units: Vec<u16> = name_bytes
+    // A lossy replacement could merge two mounted paths. Decode strictly
+    // as the little-endian units arrive, without an intermediate Vec or
+    // re-encoding the result to check whether it round-trips.
+    let units = name_bytes
         .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    // Lossy on purpose: an unpaired surrogate on disk must not cost the whole
-    // record, and the name is only used for display and grouping.
-    let name = String::from_utf16_lossy(&units);
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+    let mut name = String::with_capacity(name_len);
+    for ch in char::decode_utf16(units) {
+        name.push(ch.ok()?);
+    }
 
     Some(FileName {
         parent,

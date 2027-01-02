@@ -121,10 +121,17 @@ impl Index {
         let d_bytes = own_bytes as i128 - entry.own_bytes as i128;
         let d_files = own_files as i128 - entry.own_files as i128;
 
+        // With no descendant charges, a replacement needs no signed
+        // accumulator or clamping. This includes newly measured entries.
+        if entry.subtree_bytes == entry.own_bytes && entry.subtree_files == entry.own_files {
+            entry.subtree_bytes = own_bytes;
+            entry.subtree_files = own_files;
+        } else {
+            entry.subtree_bytes = apply_delta(entry.subtree_bytes, d_bytes);
+            entry.subtree_files = apply_delta(entry.subtree_files, d_files);
+        }
         entry.own_bytes = own_bytes;
         entry.own_files = own_files;
-        entry.subtree_bytes = apply_delta(entry.subtree_bytes, d_bytes);
-        entry.subtree_files = apply_delta(entry.subtree_files, d_files);
         entry.generation = gen;
         // Measuring own files cannot recover changes lost in descendants. A
         // stale subtree is restored only by rebuilding it, not by one delta.
@@ -132,7 +139,7 @@ impl Index {
             entry.state = Freshness::Fresh;
         }
 
-        self.propagate(key, d_bytes, d_files, gen);
+        self.propagate(key, d_bytes, d_files);
     }
 
     /// Attach `child` under `parent`, moving the child's subtree totals with it.
@@ -141,7 +148,8 @@ impl Index {
     /// different parent. A rename must not lose the subtree's bytes, and must
     /// not leave them counted under the old parent.
     pub fn link(&mut self, child: DirKey, parent: DirKey) {
-        if self.parents.get(&child) == Some(&parent) {
+        let old_parent = self.parents.get(&child).copied();
+        if old_parent == Some(parent) {
             return;
         }
         let (bytes, files) = match self.entries.get(&child) {
@@ -150,16 +158,15 @@ impl Index {
         };
 
         self.generation = self.generation.saturating_add(1);
-        let gen = self.generation;
 
         // Take the subtree away from the old parent before giving it to the new
         // one, or the bytes exist in two places at once.
-        if let Some(old) = self.parents.get(&child).copied() {
-            self.propagate_from(old, -bytes, -files, gen);
+        if let Some(old) = old_parent {
+            self.propagate_from(child, old, -bytes, -files, false);
         }
         self.parents.insert(child, parent);
         self.entries.entry(parent).or_default();
-        self.propagate(child, bytes, files, gen);
+        self.propagate_from(child, parent, bytes, files, old_parent.is_some());
         if self.entries.get(&child).map(|e| e.state) != Some(Freshness::Fresh) {
             self.invalidate_ancestors(child);
         }
@@ -171,10 +178,9 @@ impl Index {
             return;
         };
         self.generation = self.generation.saturating_add(1);
-        let gen = self.generation;
         let bytes = entry.subtree_bytes as i128;
         let files = entry.subtree_files as i128;
-        self.propagate(key, -bytes, -files, gen);
+        self.propagate(key, -bytes, -files);
         self.parents.remove(&key);
     }
 
@@ -184,24 +190,51 @@ impl Index {
     /// events. The numbers are kept -- a stale total is more useful than none,
     /// as long as the caller is told which it is.
     pub fn mark_stale(&mut self, key: DirKey) {
-        let mut children: HashMap<DirKey, Vec<DirKey>> = HashMap::default();
-        for (&child, &parent) in &self.parents {
-            children.entry(parent).or_default().push(child);
-        }
-        let mut seen = ahash::AHashSet::new();
-        let mut stack = vec![key];
-        while let Some(k) = stack.pop() {
-            if !seen.insert(k) {
-                continue;
-            }
-            if let Some(e) = self.entries.get_mut(&k) {
-                e.state = Freshness::Stale;
-            }
-            if let Some(next) = children.get(&k) {
-                stack.extend(next.iter().copied());
-            }
+        use std::collections::hash_map::Entry;
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.state = Freshness::Stale;
         }
         self.invalidate_ancestors(key);
+        // A leaf (or an unlinked, missing key) needs no scratch storage.
+        if !self.parents.values().any(|&parent| parent == key) {
+            return;
+        }
+
+        // A child's parent chain is unique. Cache whether it reaches key,
+        // borrowing only internal nodes instead of building lists of children.
+        // Freshness itself cannot answer this: an ancestor or unrelated branch
+        // can already be stale.
+        let mut in_subtree = HashMap::default();
+        in_subtree.insert(&key, true);
+        let mut path = Vec::new();
+        for (child, parent) in &self.parents {
+            path.clear();
+            let mut cursor = parent;
+            let reaches_key = loop {
+                match in_subtree.entry(cursor) {
+                    Entry::Occupied(entry) => break *entry.get(),
+                    Entry::Vacant(entry) => {
+                        // Revisiting this node before finding key means a
+                        // disjoint cycle. Leave the whole path false then.
+                        entry.insert(false);
+                        path.push(cursor);
+                        let Some(next) = self.parents.get(cursor) else {
+                            break false;
+                        };
+                        cursor = next;
+                    }
+                }
+            };
+            if reaches_key {
+                for &ancestor in &path {
+                    in_subtree.insert(ancestor, true);
+                }
+                if let Some(entry) = self.entries.get_mut(child) {
+                    entry.state = Freshness::Stale;
+                }
+            }
+        }
     }
 
     /// Ancestors contain the invalidated total; siblings themselves do not.
@@ -229,40 +262,62 @@ impl Index {
     }
 
     /// Add a delta to every ancestor of `from`, excluding `from` itself.
-    fn propagate(&mut self, from: DirKey, d_bytes: i128, d_files: i128, gen: u64) {
-        let Some(parent) = self.parents.get(&from).copied() else {
-            return;
-        };
-        // A directory that is its own parent has no ancestors. Propagating
-        // would add the delta to the entry a second time, doubling it.
-        if parent == from {
-            return;
-        }
-        self.propagate_from(parent, d_bytes, d_files, gen);
-    }
-
-    /// Add a delta to `start` and every ancestor above it.
-    ///
-    /// Bounded: a cycle in the parent links would otherwise hang the caller,
-    /// and those links come from a filesystem that may be damaged.
-    fn propagate_from(&mut self, start: DirKey, d_bytes: i128, d_files: i128, gen: u64) {
+    fn propagate(&mut self, from: DirKey, d_bytes: i128, d_files: i128) {
         if d_bytes == 0 && d_files == 0 {
             return;
         }
-        const MAX_DEPTH: usize = 256;
-        let mut current = start;
-        for _ in 0..MAX_DEPTH {
+        if let Some(&parent) = self.parents.get(&from) {
+            self.propagate_from(from, parent, d_bytes, d_files, false);
+        }
+    }
+
+    /// Apply a delta once per ancestor, even if the input contains a cycle.
+    /// A new generation identifies visited entries without allocating a set.
+    /// A move's second pass must also update shared ancestors already touched
+    /// by the subtraction. Use independent marks then and after saturation.
+    #[inline]
+    fn propagate_from(
+        &mut self,
+        from: DirKey,
+        current: DirKey,
+        d_bytes: i128,
+        d_files: i128,
+        second_pass: bool,
+    ) {
+        if d_bytes == 0 && d_files == 0 {
+            return;
+        }
+        let gen = self.generation;
+        if second_pass || gen == u64::MAX {
+            let mut seen = ahash::AHashSet::default();
+            self.walk_delta(from, current, d_bytes, d_files, |key, _| seen.insert(key));
+        } else {
+            self.walk_delta(from, current, d_bytes, d_files, |_, last| last != gen);
+        }
+    }
+
+    #[inline]
+    fn walk_delta(
+        &mut self,
+        from: DirKey,
+        mut current: DirKey,
+        d_bytes: i128,
+        d_files: i128,
+        mut first_visit: impl FnMut(DirKey, u64) -> bool,
+    ) {
+        let gen = self.generation;
+        while current != from {
             let entry = self.entries.entry(current).or_default();
+            if !first_visit(current, entry.generation) {
+                break;
+            }
             entry.subtree_bytes = apply_delta(entry.subtree_bytes, d_bytes);
             entry.subtree_files = apply_delta(entry.subtree_files, d_files);
             entry.generation = gen;
 
-            let Some(parent) = self.parents.get(&current).copied() else {
-                return;
+            let Some(&parent) = self.parents.get(&current) else {
+                break;
             };
-            if parent == current {
-                return;
-            }
             current = parent;
         }
     }
@@ -309,6 +364,10 @@ impl Index {
     /// would be read as "these directories are smaller than they are", which is
     /// worse than having no index at all.
     ///
+    /// Returns [`std::io::ErrorKind::InvalidData`] without replacing the file
+    /// if a stored directory still points to a removed parent. Reparent or
+    /// remove the remaining children before saving.
+    ///
     /// Where the file belongs is a product decision the design document leaves
     /// open, so the caller supplies the path.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -340,8 +399,18 @@ impl Index {
                 buf.extend_from_slice(&e.subtree_bytes.to_le_bytes());
                 buf.extend_from_slice(&e.subtree_files.to_le_bytes());
                 buf.extend_from_slice(&e.generation.to_le_bytes());
-                // Parent is stored alongside so the tree shape survives a reload.
-                let (pdev, pino) = self.parents.get(key).copied().unwrap_or((0, 0));
+                // Check only links that reach disk. A child can be linked
+                // before its first measurement and have no row to serialize.
+                let (pdev, pino) = match self.parents.get(key) {
+                    Some(parent) if !self.entries.contains_key(parent) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "cannot save hyperdu index with a missing parent",
+                        ));
+                    }
+                    Some(&parent) => parent,
+                    None => (0, 0),
+                };
                 buf.push(e.state.to_byte());
                 buf.extend_from_slice(&[0u8; 7]); // padding
                 buf.extend_from_slice(&pdev.to_le_bytes());
@@ -362,12 +431,22 @@ impl Index {
     /// rather than returning what it managed to read. A partial index reports
     /// directories as smaller than they are while looking complete.
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        Self::read_from(file, meta.is_file().then_some(meta.len()))
+    }
+
+    fn read_from(mut reader: impl std::io::Read, len: Option<u64>) -> std::io::Result<Self> {
         use std::io::{Error, ErrorKind};
 
-        let bytes = std::fs::read(path)?;
         let bad = |msg: &str| Error::new(ErrorKind::InvalidData, msg.to_string());
-
-        if bytes.len() < 20 || &bytes[0..8] != MAGIC {
+        let truncated = |e: Error| match e.kind() {
+            ErrorKind::UnexpectedEof => bad("truncated hyperdu index"),
+            _ => e,
+        };
+        let mut bytes = [0; 20];
+        reader.read_exact(&mut bytes).map_err(truncated)?;
+        if &bytes[0..8] != MAGIC {
             return Err(bad("not a hyperdu index"));
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -386,55 +465,74 @@ impl Index {
                     .ok_or_else(|| bad("entry count overflows"))?,
             )
             .ok_or_else(|| bad("entry count overflows"))?;
-        if bytes.len() != want {
-            return Err(bad(&format!(
-                "index is {} bytes, expected {want} for {count} entries",
-                bytes.len()
-            )));
+        if let Some(actual) = len {
+            if actual != want as u64 {
+                return Err(bad(&format!(
+                    "index is {actual} bytes, expected {want} for {count} entries"
+                )));
+            }
         }
 
         let mut ix = Index::new();
-        // Reserve only after the checked byte length matches the whole file.
-        ix.entries.reserve(count);
-        ix.parents.reserve(count.saturating_sub(1));
-        let mut max_generation = 0u64;
-        let mut pos = 20usize;
-        for _ in 0..count {
-            let u = |off: usize| -> u64 {
-                u64::from_le_bytes(bytes[pos + off..pos + off + 8].try_into().unwrap())
-            };
-            // Layout, in the order `save` writes it: dev, ino, own_bytes,
-            // own_files, subtree_bytes, subtree_files, generation (7 u64s),
-            // then the state byte with padding, then the parent's dev and ino.
-            let key = (u(0), u(8));
-            let state = Freshness::from_byte(bytes[pos + 56])
-                .ok_or_else(|| bad("unknown freshness value"))?;
-            let entry = DirEntry {
-                own_bytes: u(16),
-                own_files: u(24),
-                subtree_bytes: u(32),
-                subtree_files: u(40),
-                generation: u(48),
-                // No watcher covered the time between save and reload.
-                state: match state {
-                    Freshness::Fresh => Freshness::Stale,
-                    other => other,
-                },
-            };
-            max_generation = max_generation.max(entry.generation);
-            if key == (0, 0) || ix.entries.insert(key, entry).is_some() {
-                return Err(bad("invalid or duplicate directory identity"));
-            }
-
-            let parent = (u(64), u(72));
-            // (0, 0) is the sentinel for "no parent recorded"; a real inode
-            // pair never has both halves zero.
-            if parent != (0, 0) {
-                ix.parents.insert(key, parent);
-            }
-            pos += ENTRY_BYTES + 16;
+        // Bound the initial reservation even for sparse files; a stream
+        // without a known length may only claim space as records arrive.
+        if len.is_some() {
+            let initial = count.min(1 << 20);
+            ix.entries.reserve(initial);
+            ix.parents.reserve(initial.saturating_sub(1));
         }
-        drop(bytes);
+        let mut max_generation = 0u64;
+        const ROW: usize = ENTRY_BYTES + 16;
+        let mut block = vec![0; count.min(SAVE_BLOCK_ENTRIES) * ROW];
+        let mut remaining = count;
+        while remaining > 0 {
+            let rows = remaining.min(SAVE_BLOCK_ENTRIES);
+            let chunk = &mut block[..rows * ROW];
+            reader.read_exact(chunk).map_err(truncated)?;
+            remaining -= rows;
+            for row in chunk.chunks_exact(ROW) {
+                let u = |off: usize| -> u64 {
+                    u64::from_le_bytes(row[off..off + 8].try_into().unwrap())
+                };
+                // Layout, in the order `save` writes it: dev, ino, own_bytes,
+                // own_files, subtree_bytes, subtree_files, generation (7 u64s),
+                // then the state byte with padding, then the parent's dev and ino.
+                let key = (u(0), u(8));
+                let state =
+                    Freshness::from_byte(row[56]).ok_or_else(|| bad("unknown freshness value"))?;
+                let entry = DirEntry {
+                    own_bytes: u(16),
+                    own_files: u(24),
+                    subtree_bytes: u(32),
+                    subtree_files: u(40),
+                    generation: u(48),
+                    // No watcher covered the time between save and reload.
+                    state: match state {
+                        Freshness::Fresh => Freshness::Stale,
+                        other => other,
+                    },
+                };
+                max_generation = max_generation.max(entry.generation);
+                if key == (0, 0) || ix.entries.insert(key, entry).is_some() {
+                    return Err(bad("invalid or duplicate directory identity"));
+                }
+
+                let parent = (u(64), u(72));
+                // (0, 0) is the sentinel for "no parent recorded"; a real inode
+                // pair never has both halves zero.
+                if parent != (0, 0) {
+                    ix.parents.insert(key, parent);
+                }
+            }
+        }
+        drop(block);
+        // A writer could have appended data after metadata() or the source
+        // could be a stream. Do not accept an extra record or trailing byte.
+        match reader.read_exact(&mut [0]) {
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {}
+            Err(err) => return Err(err),
+            Ok(()) => return Err(bad("trailing bytes in hyperdu index")),
+        }
         // Continue numbering above anything already stored, so an update after
         // a reload cannot reuse a generation.
         ix.generation = max_generation;
@@ -442,7 +540,13 @@ impl Index {
         Ok(ix)
     }
 
-    fn validate_loaded(&self) -> std::io::Result<()> {
+    fn validate_loaded(&mut self) -> std::io::Result<()> {
+        self.resolve_totals::<false>()
+    }
+
+    // A snapshot starts with direct charges in both fields. On load the
+    // saved totals must instead be verified, never silently recomputed.
+    fn resolve_totals<const POPULATE: bool>(&mut self) -> std::io::Result<()> {
         let bad =
             || std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent index tree");
         // Only internal nodes need scratch space. A completed child can walk
@@ -473,7 +577,7 @@ impl Index {
             let mut bytes = entry.own_bytes;
             let mut files = entry.own_files;
             loop {
-                if (bytes, files) != (entry.subtree_bytes, entry.subtree_files) {
+                if !POPULATE && (bytes, files) != (entry.subtree_bytes, entry.subtree_files) {
                     return Err(bad());
                 }
                 visited += 1;
@@ -491,12 +595,23 @@ impl Index {
                 entry = self.entries.get(&key).ok_or_else(bad)?;
                 bytes = p.bytes.checked_add(entry.own_bytes).ok_or_else(bad)?;
                 files = p.files.checked_add(entry.own_files).ok_or_else(bad)?;
+                if POPULATE {
+                    p.bytes = bytes;
+                    p.files = files;
+                }
             }
         }
         // A cycle, including a zero-byte cycle with valid local totals,
         // cannot finish all its children.
         if visited != self.entries.len() {
             return Err(bad());
+        }
+        if POPULATE {
+            for (key, node) in pending {
+                let entry = self.entries.get_mut(&key).ok_or_else(bad)?;
+                entry.subtree_bytes = node.bytes;
+                entry.subtree_files = node.files;
+            }
         }
         Ok(())
     }
@@ -675,12 +790,79 @@ mod tests {
         assert_eq!(state, Freshness::Stale, "as long as the caller is told");
     }
 
+    fn assert_mark_stale(mut ix: Index, key: DirKey, affected: &[DirKey]) {
+        let mut expected = ix.entries.clone();
+        for dir in affected {
+            expected.get_mut(dir).unwrap().state = Freshness::Stale;
+        }
+        let parents = ix.parents.clone();
+        let generation = ix.generation;
+        for _ in 0..2 {
+            ix.mark_stale(key);
+            assert_eq!(ix.entries, expected);
+            assert_eq!(ix.parents, parents);
+            assert_eq!(ix.generation, generation);
+        }
+    }
+
     #[test]
-    fn marking_stale_on_a_cycle_does_not_hang() {
+    fn marking_a_leaf_keeps_siblings_and_preserves_totals() {
         let mut ix = Index::new();
-        ix.link(A, B);
+        for key in [ROOT, A, B, C] {
+            ix.set_own(key, key.1, 1);
+        }
+        ix.link(A, ROOT);
         ix.link(B, A);
-        ix.mark_stale(A);
+        ix.link(C, A);
+        assert_mark_stale(ix, B, &[B, A, ROOT]);
+    }
+
+    #[test]
+    fn missing_keys_are_not_inserted_but_their_children_are_reached() {
+        let mut ix = wide_index(2);
+        let missing = (2, 1);
+        ix.set_own(B, 100, 1);
+        ix.link(B, missing);
+        ix.remove(missing);
+        assert_eq!(ix.parent_of(B), Some(missing));
+        assert_mark_stale(ix, missing, &[B]);
+        assert_mark_stale(wide_index(2), A, &[]);
+    }
+
+    #[test]
+    fn cycles_with_branches_distinguish_ancestors_from_descendants() {
+        let branch = (2, 1);
+        let sibling = (2, 2);
+        let unrelated = (2, 3);
+        for (key, affected) in [
+            (A, &[ROOT, A, B, C, branch, sibling][..]),
+            (C, &[ROOT, A, B, C, branch][..]),
+        ] {
+            let mut ix = Index::new();
+            for dir in [ROOT, A, B, C, branch, sibling, unrelated] {
+                ix.set_own(dir, 0, 0);
+            }
+            ix.link(ROOT, A);
+            ix.link(A, B);
+            ix.link(B, ROOT);
+            ix.link(C, B);
+            ix.link(branch, C);
+            ix.link(sibling, A);
+            ix.link(unrelated, unrelated);
+            assert_mark_stale(ix, key, affected);
+        }
+    }
+
+    #[test]
+    fn marking_a_self_parent_reaches_its_descendants_only() {
+        let mut ix = Index::new();
+        for dir in [ROOT, A, B, C] {
+            ix.set_own(dir, 0, 0);
+        }
+        ix.link(A, A);
+        ix.link(B, A);
+        ix.link(C, B);
+        assert_mark_stale(ix, A, &[A, B, C]);
     }
 
     #[test]
@@ -689,8 +871,14 @@ mod tests {
         ix.link(A, B);
         ix.link(B, A);
         ix.set_own(A, 100, 1);
-        // Bounded walk; reaching this line at all is the assertion.
-        assert!(ix.get(A).unwrap().subtree_bytes >= 100);
+        assert_eq!(ix.get(A).unwrap().subtree_bytes, 100);
+        assert_eq!(ix.get(B).unwrap().subtree_bytes, 100);
+        ix.link(C, A);
+        ix.set_own(C, 25, 2);
+        for key in [A, B] {
+            let row = ix.get(key).unwrap();
+            assert_eq!((row.subtree_bytes, row.subtree_files), (125, 3));
+        }
     }
 
     #[test]
@@ -711,7 +899,7 @@ mod tests {
     #[test]
     fn deep_nesting_still_reaches_the_root() {
         let mut ix = Index::new();
-        let depth = 100u64;
+        let depth = 1024u64;
         for i in 1..=depth {
             ix.link((1, i + 1), (1, i));
         }
@@ -721,6 +909,26 @@ mod tests {
             777,
             "propagation must cover realistic nesting"
         );
+    }
+
+    #[test]
+    fn moving_a_subtree_updates_shared_ancestors_even_at_saturation() {
+        for initial in [0, u64::MAX - 1] {
+            let mut ix = Index::new();
+            ix.generation = initial;
+            ix.link(A, ROOT);
+            ix.link(B, ROOT);
+            ix.set_own(C, 500, 1);
+            ix.link(C, A);
+            ix.link(C, B);
+            assert_eq!(ix.get(ROOT).unwrap().subtree_bytes, 500);
+            assert_eq!(ix.get(A).unwrap().subtree_bytes, 0);
+            assert_eq!(ix.get(B).unwrap().subtree_bytes, 500);
+            ix.set_own(C, 42, 1);
+            assert_eq!(ix.get(ROOT).unwrap().subtree_bytes, 42);
+            ix.remove(C);
+            assert_eq!(ix.get(ROOT).unwrap().subtree_bytes, 0);
+        }
     }
 
     // --- persistence ---------------------------------------------------------
@@ -781,6 +989,44 @@ mod tests {
                 assert_eq!(loaded.get(key), Some(&expected));
             }
         }
+    }
+
+    #[test]
+    fn removing_a_parent_cannot_replace_a_readable_snapshot_with_an_orphan() {
+        let (dir, path) = temp_index_path();
+        let mut ix = tree();
+        ix.set_own(B, 7, 1);
+        ix.save(&path).unwrap();
+        let previous = std::fs::read(&path).unwrap();
+
+        ix.remove(A);
+        let err = ix.save(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let back = Index::load(&path).unwrap();
+        assert_eq!(back.parent_of(B), Some(A));
+        assert_eq!(back.get(ROOT).unwrap().subtree_bytes, 7);
+
+        ix.remove(B);
+        ix.save(&path).unwrap();
+        assert_eq!(
+            Index::load(&path).unwrap().get(ROOT).unwrap().subtree_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn unmeasured_children_do_not_require_parent_records_on_disk() {
+        let (_dir, path) = temp_index_path();
+        let mut ix = tree();
+        ix.remove(A);
+        assert_eq!(ix.parent_of(B), Some(A));
+        assert!(ix.get(B).is_none());
+        ix.save(&path).unwrap();
+        let back = Index::load(&path).unwrap();
+        assert_eq!(back.len(), 1);
+        assert!(back.get(ROOT).is_some());
     }
 
     #[test]
@@ -935,6 +1181,52 @@ mod tests {
 
         let err = Index::load(&path).expect_err("must refuse");
         assert!(err.to_string().contains("version"));
+    }
+
+    #[test]
+    fn reader_bounds_each_request_and_handles_short_reads_across_block_edges() {
+        use std::io::{self, Read};
+
+        struct Short<'a>(&'a [u8]);
+        impl Read for Short<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(buf.len() <= SAVE_BLOCK_ENTRIES * 80);
+                let n = buf.len().min(113);
+                self.0.read(&mut buf[..n])
+            }
+        }
+
+        let ix = wide_index(SAVE_BLOCK_ENTRIES * 2);
+        let mut data = Vec::new();
+        ix.write_blocks(|bytes| {
+            data.extend_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap();
+        let len = data.len() as u64;
+        for advertised in [Some(len), None] {
+            let read = Index::read_from(Short(&data), advertised).unwrap();
+            assert_eq!(read.len(), ix.len());
+            assert_eq!(read.parents, ix.parents);
+            assert!(Index::read_from(Short(&data[..data.len() - 1]), advertised).is_err());
+            data.push(0);
+            assert!(Index::read_from(Short(&data), advertised).is_err());
+            data.pop();
+        }
+    }
+
+    #[test]
+    fn reader_rejects_a_duplicate_identity_in_a_later_block() {
+        let ix = wide_index(SAVE_BLOCK_ENTRIES);
+        let mut data = Vec::new();
+        ix.write_blocks(|bytes| {
+            data.extend_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap();
+        data.copy_within(20..36, 20 + SAVE_BLOCK_ENTRIES * 80);
+        let err = Index::read_from(data.as_slice(), Some(data.len() as u64)).unwrap_err();
+        assert!(err.to_string().contains("duplicate"));
     }
 
     #[test]

@@ -82,6 +82,7 @@ impl<'a> Paths<'a> {
     }
 }
 
+#[cfg(test)]
 fn join_path(prefix: &str, rest: &str) -> PathBuf {
     if rest.is_empty() {
         return PathBuf::from(prefix);
@@ -149,67 +150,100 @@ pub(crate) fn try_to_stat_map(
     root_prefix: &str,
     compute_physical: bool,
 ) -> Option<crate::StatMap> {
-    let mut records = HashMap::with_capacity(entries.len());
+    // The reader emits strictly increasing record IDs (possibly with gaps).
+    // In that order a scalar comparison proves uniqueness even for files.
+    // Other callers can supply arbitrary order and still get full validation.
+    let mut pending = HashMap::new();
+    let mut previous = 0;
+    let mut ordered = true;
     for entry in entries {
         if entry.record < 16
-            || records.insert(entry.record, entry).is_some()
             || entry.name.is_empty()
             || matches!(entry.name.as_str(), "." | "..")
-            || entry.name.chars().any(|c| matches!(c, '\\' | '/' | '\0'))
+            || entry
+                .name
+                .as_bytes()
+                .iter()
+                .any(|b| matches!(b, b'\\' | b'/' | 0))
         {
             return None;
         }
-    }
-    // Only validated directory IDs can own bytes. A present None denotes a
-    // known NTFS metadata subtree; a missing ID still rejects the entire scan.
-    let mut directories =
-        HashMap::from([(ROOT_RECORD, Some((String::new(), crate::Stat::default())))]);
-    let prefix_units = root_prefix.encode_utf16().count();
-    for directory in entries.iter().filter(|entry| entry.is_directory) {
-        if directories.contains_key(&directory.record) {
-            continue;
+        ordered &= entry.record > previous;
+        previous = entry.record;
+        if entry.is_directory {
+            pending.insert(entry.record, entry);
         }
-        let mut chain = Vec::new();
-        let mut active = HashSet::new();
+    }
+    if !ordered {
+        let mut seen = HashSet::with_capacity(entries.len());
+        if entries.iter().any(|entry| !seen.insert(entry.record)) {
+            return None;
+        }
+    }
+
+    // Only directory IDs can own bytes. None denotes known NTFS metadata.
+    // Store the final path and the relative UTF-16 length separately to
+    // preserve the existing conservative prefix/separator allowance.
+    struct Directory {
+        path: String,
+        units: usize,
+        stat: crate::Stat,
+    }
+    let mut directories = HashMap::with_capacity(pending.len() + 1);
+    directories.insert(
+        ROOT_RECORD,
+        Some(Directory {
+            path: root_prefix.to_owned(),
+            units: 0,
+            stat: crate::Stat::default(),
+        }),
+    );
+    let prefix_units = root_prefix.encode_utf16().count();
+    let mut chain = Vec::new();
+    for directory in entries.iter().filter(|entry| entry.is_directory) {
         let mut current = directory.record;
-        let mut path = loop {
-            if let Some(resolved) = directories.get(&current) {
-                break resolved.as_ref().map(|(path, _)| path.clone());
-            }
-            if current < 16 {
-                break None;
-            }
-            let entry = records.get(&current)?;
-            if !entry.is_directory || !active.insert(current) {
-                return None;
-            }
-            chain.push(*entry);
+        while current >= 16 && !directories.contains_key(&current) {
+            // Removing before descent also detects cycles: revisiting a node
+            // on this chain finds it in neither pending nor resolved.
+            let entry = pending.remove(&current)?;
+            chain.push(entry);
             current = entry.parent;
-        };
-        for entry in chain.into_iter().rev() {
-            if let Some(value) = &mut path {
-                if !value.is_empty() {
-                    value.push('\\');
-                }
-                value.push_str(&entry.name);
-                // Decline unrepresentable paths instead of returning a partial map.
-                if value.encode_utf16().count() + prefix_units + 1 > 32767 {
+        }
+        for entry in chain.drain(..).rev() {
+            let parent = directories.get(&entry.parent).and_then(Option::as_ref);
+            let resolved = if let Some(parent) = parent {
+                let units = parent.units
+                    + usize::from(parent.units != 0)
+                    + entry.name.encode_utf16().count();
+                if units + prefix_units + 1 > 32767 {
                     return None;
                 }
-            }
-            directories.insert(
-                entry.record,
-                path.clone().map(|path| (path, crate::Stat::default())),
-            );
+                let mut path = String::with_capacity(parent.path.len() + entry.name.len() + 1);
+                path.push_str(&parent.path);
+                if !path.ends_with('\\') && !path.ends_with('/') {
+                    path.push('\\');
+                }
+                path.push_str(&entry.name);
+                Some(Directory {
+                    path,
+                    units,
+                    stat: crate::Stat::default(),
+                })
+            } else {
+                // The walk above only stops at a resolved ID or a metadata
+                // record below 16. A missing user parent has already failed.
+                None
+            };
+            directories.insert(entry.record, resolved);
         }
     }
-    drop(records);
+    drop(pending);
     let mut total = crate::Stat::default();
     for file in entries.iter().filter(|entry| !entry.is_directory) {
         if file.parent < 16 && file.parent != ROOT_RECORD {
             continue;
         }
-        let Some((_, stat)) = directories.get_mut(&file.parent)? else {
+        let Some(Directory { stat, .. }) = directories.get_mut(&file.parent)? else {
             continue;
         };
         let physical = if compute_physical {
@@ -229,8 +263,8 @@ pub(crate) fn try_to_stat_map(
     // and the volume root. Do not merge two distinct IDs with the same path.
     let mut map = crate::StatMap::default();
     map.reserve(directories.len());
-    for (path, stat) in directories.into_values().flatten() {
-        if map.insert(join_path(root_prefix, &path), stat).is_some() {
+    for Directory { path, stat, .. } in directories.into_values().flatten() {
+        if map.insert(PathBuf::from(path), stat).is_some() {
             return None;
         }
     }
@@ -329,6 +363,49 @@ mod tests {
                 );
                 assert_eq!(map[&PathBuf::from("C:\\empty")], (0, 0, 0));
             }
+            entries.reverse();
+        }
+    }
+
+    #[test]
+    fn record_order_is_optional_but_file_and_directory_ids_must_be_unique() {
+        let mut records = vec![
+            entry(19, 50, "child", false),
+            entry(35, ROOT_RECORD, "root-file", false),
+            entry(50, ROOT_RECORD, "dir", true),
+        ];
+        let expected = values(try_to_stat_map(&records, "C:", true).unwrap());
+        records.reverse();
+        assert_eq!(
+            values(try_to_stat_map(&records, "C:", true).unwrap()),
+            expected
+        );
+        for id in [19, 35, 50] {
+            records.push(entry(id, ROOT_RECORD, "other", false));
+            assert!(try_to_stat_map(&records, "C:", true).is_none());
+            records.pop();
+        }
+    }
+
+    #[test]
+    fn cached_utf16_budget_includes_each_separator_and_surrogate_pair() {
+        let mut entries = vec![
+            entry(16, 99, "𠮷", true),
+            entry(99, ROOT_RECORD, "親", true),
+        ];
+        // "C:" + conservative separator + 親 + separator + 2 UTF-16 units.
+        entries[0].name.push_str(&"x".repeat(32767 - 7));
+        for _ in 0..2 {
+            let map = try_to_stat_map(&entries, "C:", true).unwrap();
+            assert_eq!(map.len(), 3);
+            assert!(map.contains_key(&PathBuf::from(format!(
+                "C:\\親\\𠮷{}",
+                "x".repeat(32767 - 7)
+            ))));
+            let index = entries.iter().position(|e| e.record == 16).unwrap();
+            entries[index].name.push('x');
+            assert!(try_to_stat_map(&entries, "C:", true).is_none());
+            entries[index].name.pop();
             entries.reverse();
         }
     }

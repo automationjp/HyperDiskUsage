@@ -40,3 +40,36 @@ fn large_directory_totals_do_not_depend_on_worker_count() {
         assert_eq!(one.1, logical, "{mode:?}");
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn full_path_filters_apply_before_deferral_and_after_resume() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, sync::atomic::Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("base");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    // More surviving names than the first batch threshold.
+    for n in 0..5000 {
+        fs::File::create(root.join(format!("file-{n:04}"))).unwrap();
+    }
+    for name in ["skip-lengthy-name.tmp", "regex.bin", "nested/hide-me"] {
+        fs::write(root.join(name), b"excluded").unwrap();
+    }
+    fs::write(root.join(OsStr::from_bytes(b"raw-\xff")), b"x").unwrap();
+    fs::write(root.join("nested/short"), b"yz").unwrap();
+    for (threads, split) in [(1, 0), (4, 0), (4, 4317)] {
+        let opt = Options {
+            threads,
+            exclude_contains: vec!["/nested/hide".into()],
+            exclude_regex: vec![r"/base/regex\.bin$".into()],
+            exclude_glob: vec!["**/base/skip-*.tmp".into()],
+            ..Options::default()
+        };
+        opt.dir_yield_every.store(split, Ordering::Relaxed);
+        let map = scan_directory(&root, &opt).unwrap();
+        assert_eq!((map[&root].files, map[&root].logical), (5002, 3));
+        assert_eq!(map[&root.join("nested")].files, 1);
+        assert_eq!(opt.error_count.load(Ordering::Relaxed), 0);
+    }
+}

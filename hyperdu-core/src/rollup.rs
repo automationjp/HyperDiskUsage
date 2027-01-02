@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::Path;
 
 use ahash::AHashMap as HashMap;
@@ -15,38 +16,81 @@ pub fn rollup_child_to_parent(mut map: StatMap) -> StatMap {
         return map;
     }
 
+    // No Vec index can equal usize::MAX. Keep the parent link one word.
+    const ROOT: usize = usize::MAX;
     struct Node<'a> {
+        path: &'a Path,
         stat: &'a mut Stat,
-        parent: Option<usize>,
+        parent: usize,
         pending: usize,
     }
 
+    // A normal walk produces exactly the same spelling for a directory and
+    // each child's parent. Hash that spelling without parsing components.
     let mut nodes = Vec::with_capacity(map.len());
-    let mut index = HashMap::<&Path, usize>::with_capacity(map.len());
+    let mut index = HashMap::<&OsStr, usize>::with_capacity(map.len());
     for (path, stat) in &mut map {
-        index.insert(path, nodes.len());
+        index.insert(path.as_os_str(), nodes.len());
         nodes.push(Node {
+            path,
             stat,
-            parent: None,
+            parent: ROOT,
             pending: 0,
         });
     }
-    for (&path, &id) in &index {
-        // The immediate parent can be absent, e.g. after a read error.
-        if let Some(&parent) = path.ancestors().skip(1).find_map(|p| index.get(p)) {
-            nodes[id].parent = Some(parent);
+    let mut missing = 0;
+    for id in 0..nodes.len() {
+        if let Some(&parent) = nodes[id]
+            .path
+            .parent()
+            .and_then(|p| index.get(p.as_os_str()))
+        {
+            nodes[id].parent = parent;
             nodes[parent].pending += 1;
+        } else {
+            missing += 1;
         }
     }
     drop(index);
+    // Every edge goes to an immediate parent, so a single unmatched node
+    // must be the root of the entire tree. Multiple roots can also signal
+    // gaps (e.g. read errors) or equivalent paths with different spellings.
+    // Resolve only those links with Path's component-aware equality.
+    if missing > 1 {
+        let mut normalized: HashMap<_, _> =
+            nodes.iter().enumerate().map(|(i, n)| (n.path, i)).collect();
+        for id in 0..nodes.len() {
+            if nodes[id].parent != ROOT {
+                continue;
+            }
+            let Some(dir) = nodes[id].path.parent() else {
+                continue;
+            };
+            let parent = if let Some(&parent) = normalized.get(dir) {
+                parent
+            } else if let Some(&parent) = dir.ancestors().skip(1).find_map(|p| normalized.get(p)) {
+                // Siblings often share the same missing directory. Reuse the
+                // lookup without allowing the cache to grow the table.
+                if normalized.len() < normalized.capacity() {
+                    normalized.insert(dir, parent);
+                }
+                parent
+            } else {
+                continue;
+            };
+            nodes[id].parent = parent;
+            nodes[parent].pending += 1;
+        }
+    }
     for i in 0..nodes.len() {
         let mut child = i;
         while nodes[child].pending == 0 {
             // Consume the edge: a parent reached before its own turn in the
             // outer loop must not be counted a second time.
-            let Some(parent) = nodes[child].parent.take() else {
+            let parent = std::mem::replace(&mut nodes[child].parent, ROOT);
+            if parent == ROOT {
                 break;
-            };
+            }
             let total = *nodes[child].stat;
             nodes[parent].stat.add(&total);
             nodes[parent].pending -= 1;
@@ -119,6 +163,42 @@ mod tests {
         assert_eq!(out[&root.join("a").join("b")].files, 4);
         assert_eq!(out[&root.join("c")].files, 8);
         assert!(!out.contains_key(Path::new("/scan")));
+    }
+
+    #[test]
+    fn equivalent_spellings_and_missing_siblings_keep_the_nearest_ancestor() {
+        let mut input = StatMap::default();
+        for (path, count) in [
+            ("root/", 1),
+            ("root//a/.", 2),
+            ("root/a/gap/b", 4),
+            ("root/./a/gap/c", 8),
+            ("root/a/gap/b/leaf", 16),
+            ("other", 32),
+        ] {
+            input.insert(PathBuf::from(path), stat(count));
+        }
+        let out = rollup_child_to_parent(input);
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[Path::new("root")].files, 31);
+        assert_eq!(out[Path::new("root/a")].files, 30);
+        assert_eq!(out[Path::new("root/a/gap/b")].files, 20);
+        assert_eq!(out[Path::new("other")].files, 32);
+        assert!(!out.contains_key(Path::new("root/a/gap")));
+    }
+
+    #[test]
+    fn deep_tree_rolls_up_each_edge_once() {
+        let mut input = StatMap::default();
+        let mut path = PathBuf::from("root");
+        for _ in 0..256 {
+            input.insert(path.clone(), stat(1));
+            path.push("child");
+        }
+        let out = rollup_child_to_parent(input);
+        for (depth, dir) in path.ancestors().skip(1).take(256).enumerate() {
+            assert_eq!(out[dir].files, depth as u64 + 1);
+        }
     }
 
     #[test]

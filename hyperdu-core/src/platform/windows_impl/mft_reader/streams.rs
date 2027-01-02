@@ -266,28 +266,17 @@ impl<S: VolumeSource> MftReader<S> {
             return Some(StreamSizes::default());
         }
         let cluster = self.geometry.cluster_size();
-        let mut extents = Vec::new();
-        let mut refs = Vec::new();
-        let mut has_list = false;
-        for attr in Attributes::new(rec, header) {
-            match attr.type_code {
-                attr_type::DATA => extents.push(extent(rec, &attr, cluster)?),
-                attr_type::ATTRIBUTE_LIST => {
-                    if has_list {
-                        return None;
-                    }
-                    has_list = true;
-                    refs = references(&self.list_value(rec, &attr)?)?;
-                }
-                _ => {}
-            }
-        }
-        // Almost every file has one base-record stream. Avoid building a hash
-        // table or allocating an extension cache on that hot path.
-        if !has_list && extents.len() <= 1 {
-            let Some(ext) = extents.pop() else {
-                return Some(StreamSizes::default());
-            };
+        // A single DATA attribute without a list needs no extent vector,
+        // extension cache or stream grouping. Scan past unrelated attributes
+        // before deciding so a trailing list still gets validated.
+        let mut attrs = Attributes::new(rec, header)
+            .filter(|a| matches!(a.type_code, attr_type::DATA | attr_type::ATTRIBUTE_LIST));
+        let Some(first) = attrs.next() else {
+            return Some(StreamSizes::default());
+        };
+        let second = attrs.next();
+        if first.type_code == attr_type::DATA && second.is_none() {
+            let ext = extent(rec, &first, cluster)?;
             let mut sizes = ext.sizes?;
             if ext.low != 0 {
                 return None;
@@ -307,6 +296,22 @@ impl<S: VolumeSource> MftReader<S> {
                     ..Default::default()
                 }
             });
+        }
+        let mut extents = Vec::new();
+        let mut refs = Vec::new();
+        let mut has_list = false;
+        for attr in std::iter::once(first).chain(second).chain(attrs) {
+            match attr.type_code {
+                attr_type::DATA => extents.push(extent(rec, &attr, cluster)?),
+                attr_type::ATTRIBUTE_LIST => {
+                    if has_list {
+                        return None;
+                    }
+                    has_list = true;
+                    refs = references(&self.list_value(rec, &attr)?)?;
+                }
+                _ => {}
+            }
         }
         let base_reference = number | ((u16_at(rec, 16)? as u64) << 48);
         let mut records = HashMap::new();
