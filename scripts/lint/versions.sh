@@ -283,7 +283,7 @@ if [ "$fix" -eq 1 ] && [ "${#fixups[@]}" -gt 0 ]; then
                     after_at = p + length(old)
                     after = (after_at <= length(line)) ? substr(line, after_at, 1) : ""
                     next_after = (after_at + 1 <= length(line)) ? substr(line, after_at + 1, 1) : ""
-                    continues = (after ~ /[0-9~-]/) || (after == "." && next_after ~ /[0-9A-Za-z]/)
+                    continues = (after ~ /[0-9A-Za-z~-]/) || (after == "." && next_after ~ /[0-9A-Za-z]/)
                     whole = (before !~ /[0-9.~-]/) && !continues
                     out = out substr(line, 1, p - 1) (whole ? new : old)
                     line = substr(line, after_at)
